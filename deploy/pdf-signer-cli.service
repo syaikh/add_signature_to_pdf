@@ -1,0 +1,15 @@
+[Unit]
+Description=PDF Signer CLI Batch (Podman)
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=podman run --rm \
+  -v /opt/pdf-signer/input:/input:Z \
+  -v /opt/pdf-signer/output:/output:Z \
+  pdf-signer \
+  python -m cli.main --input /input --output /output --name "Admin" --signature /app/web/static/sig.png
+
+# Hardening
+NoNewPrivileges=true
+PrivateTmp=true

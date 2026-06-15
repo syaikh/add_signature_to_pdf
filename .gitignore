@@ -6,3 +6,12 @@ output/
 *.png
 transparent_*
 *.jpeg
+*.jpg
+web/static/
+frontend/node_modules/
+frontend/dist/
+.env
+*.egg-info/
+dist/
+build/
+

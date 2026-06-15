@@ -1,0 +1,42 @@
+version: "3.9"
+
+services:
+  app:
+    image: pdf-signer:latest
+    build:
+      context: ..
+      dockerfile: deploy/Containerfile
+    ports:
+      - "${PORT:-8000}:8000"
+    environment:
+      - APP_ENV=${APP_ENV:-development}
+      - AUTH_REQUIRED=${AUTH_REQUIRED:-false}
+      - API_KEY=${API_KEY:-}
+      - MAX_UPLOAD_SIZE_MB=${MAX_UPLOAD_SIZE_MB:-50}
+      - CLEANUP_INTERVAL_MINUTES=${CLEANUP_INTERVAL_MINUTES:-30}
+      - TASK_TTL_MINUTES=${TASK_TTL_MINUTES:-60}
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp:noexec,nosuid,size=256M
+    restart: unless-stopped
+
+  proxy:
+    image: docker.io/library/caddy:2
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+    environment:
+      - DOMAIN=${DOMAIN:-localhost}
+    restart: unless-stopped
+    profiles:
+      - production
+    depends_on:
+      - app
+
+volumes:
+  caddy_data:

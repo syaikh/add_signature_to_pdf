@@ -1,4 +1,3 @@
-import argparse
 import os
 import sys
 import tempfile
@@ -9,37 +8,34 @@ from unittest.mock import MagicMock
 import numpy as np
 from PIL import Image
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+# Mock fitz before any module imports it (for CLI test)
 sys.modules.setdefault("fitz", MagicMock())
-import main
+
+from src.core.models import PLACEHOLDER
+from src.core.transparency import make_transparent
 
 
-class SmokeTestMain(unittest.TestCase):
-    def test_get_image_aspect_ratio_and_transparency(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            source_path = Path(tmpdir) / "sig.png"
-            output_path = Path(tmpdir) / "sig_transparent.png"
+class SmokeTestCore(unittest.TestCase):
+    def test_make_transparent(self):
+        image = Image.new("RGB", (120, 80), color=(255, 255, 255))
+        for x in range(20, 100):
+            for y in range(20, 60):
+                image.putpixel((x, y), (0, 0, 0))
 
-            image = Image.new("RGB", (120, 80), color=(255, 255, 255))
-            for x in range(20, 100):
-                for y in range(20, 60):
-                    image.putpixel((x, y), (0, 0, 0))
-            image.save(source_path, format="PNG")
+        result = make_transparent(image, white_threshold=250, alpha_softness=15)
+        self.assertEqual(result.mode, "RGBA")
+        alpha_channel = np.array(result.getchannel("A"))
+        self.assertEqual(alpha_channel.shape, (80, 120))
+        self.assertTrue((alpha_channel == 0).any())
 
-            aspect_ratio = main._get_image_aspect_ratio(str(source_path))
-            self.assertAlmostEqual(aspect_ratio, 120 / 80)
-
-            main.make_signature_transparent(
-                str(source_path), str(output_path), white_threshold=250, alpha_softness=15
-            )
-            self.assertTrue(output_path.exists())
-
-            with Image.open(output_path) as converted:
-                self.assertEqual(converted.mode, "RGBA")
-                alpha_channel = np.array(converted.getchannel("A"))
-                self.assertEqual(alpha_channel.shape, (80, 120))
-                self.assertTrue((alpha_channel == 0).any())
+    def test_placeholder_constant(self):
+        self.assertEqual(PLACEHOLDER, "{{SIGNATURE}}")
 
     def test_cli_no_pdfs_exits_gracefully(self):
+        from cli.main import main
+
         with tempfile.TemporaryDirectory() as tmpdir:
             input_dir = Path(tmpdir) / "input"
             output_dir = Path(tmpdir) / "output"
@@ -52,19 +48,14 @@ class SmokeTestMain(unittest.TestCase):
             argv_backup = sys.argv
             try:
                 sys.argv = [
-                    "main.py",
-                    "--input",
-                    str(input_dir),
-                    "--output",
-                    str(output_dir),
-                    "--name",
-                    "Jane Doe",
-                    "--signature",
-                    str(signature_path),
-                    "--workers",
-                    "1",
+                    "cli/main.py",
+                    "--input", str(input_dir),
+                    "--output", str(output_dir),
+                    "--name", "Jane Doe",
+                    "--signature", str(signature_path),
+                    "--workers", "1",
                 ]
-                main.main()
+                main()
             finally:
                 sys.argv = argv_backup
 

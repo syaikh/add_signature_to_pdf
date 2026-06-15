@@ -1,0 +1,65 @@
+import asyncio
+import logging
+import time
+import uuid
+from dataclasses import dataclass, field
+from enum import Enum
+from typing import Dict, Optional
+
+from PIL import Image
+
+log = logging.getLogger(__name__)
+
+
+class TaskStatus(str, Enum):
+    PENDING = "pending"
+    PROCESSING = "processing"
+    COMPLETED = "completed"
+    FAILED = "failed"
+
+
+@dataclass
+class BulkTask:
+    task_id: str
+    status: TaskStatus = TaskStatus.PENDING
+    total: int = 0
+    completed: int = 0
+    failed: int = 0
+    errors: Dict[str, str] = field(default_factory=dict)
+    current_file: Optional[str] = None
+    results: Dict[str, bytes] = field(default_factory=dict)
+    created_at: float = field(default_factory=time.time)
+
+
+class TaskStore:
+    def __init__(self, ttl_minutes: int = 60):
+        self._tasks: Dict[str, BulkTask] = {}
+        self._ttl = ttl_minutes * 60
+
+    def create(self) -> BulkTask:
+        task_id = uuid.uuid4().hex
+        task = BulkTask(task_id=task_id)
+        self._tasks[task_id] = task
+        return task
+
+    def get(self, task_id: str) -> Optional[BulkTask]:
+        return self._tasks.get(task_id)
+
+    def cleanup_expired(self) -> None:
+        now = time.time()
+        expired = [
+            tid for tid, t in self._tasks.items()
+            if now - t.created_at > self._ttl
+        ]
+        for tid in expired:
+            del self._tasks[tid]
+        if expired:
+            log.info("Cleaned up %d expired tasks", len(expired))
+
+    async def periodic_cleanup(self, interval_minutes: int = 30) -> None:
+        while True:
+            await asyncio.sleep(interval_minutes * 60)
+            self.cleanup_expired()
+
+
+store = TaskStore()

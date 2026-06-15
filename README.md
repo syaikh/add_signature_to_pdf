@@ -1,156 +1,191 @@
-# 📝 Add Signature to PDF
+# PDF Signer — CLI + Web
 
-Script Python untuk menyisipkan gambar tanda tangan ke dalam file PDF secara otomatis, berdasarkan posisi placeholder teks `{{SIGNATURE}}`.
-
----
-
-## ✨ Fitur
-
-- 🔍 **Deteksi placeholder otomatis** — mencari teks `{{SIGNATURE}}` di setiap halaman PDF
-- 🖼️ **Background removal** — menghapus latar putih dari gambar tanda tangan menggunakan NumPy (cepat)
-- 📐 **Auto-alignment** — mendeteksi apakah tanda tangan harus rata kiri atau rata tengah
-- ⚡ **Pemrosesan paralel** — menggunakan `ThreadPoolExecutor` untuk memproses banyak PDF secara bersamaan
-- 📏 **Aspect ratio preserved** — ukuran tanda tangan mengikuti jarak ke teks nama di bawahnya
-- ⚖️ **Balanced margins** — margin atas dan bawah gambar dijamin 5pt yang sama
-- 🪵 **Logging terstruktur** — output yang jelas dengan timestamp
+Sisipkan gambar tanda tangan ke file PDF secara otomatis berdasarkan placeholder `{{SIGNATURE}}`. Tersedia sebagai **CLI tool** dan **Web application** (FastAPI + Svelte 5).
 
 ---
 
-## 📦 Requirements
+> **Production deployment guide** → see [DEPLOY.md](DEPLOY.md) for VPS setup, Podman/container deployment, systemd services, security hardening, and scheduled batch processing.
 
-- Python 3.8+
-- [PyMuPDF](https://pymupdf.readthedocs.io/) (`fitz`)
-- [Pillow](https://python-pillow.org/)
-- [NumPy](https://numpy.org/)
+---
 
-### Instalasi dependensi
+## Features
+
+- Automatic `{{SIGNATURE}}` placeholder detection on every page
+- White background removal from signature image (NumPy vectorized)
+- Auto-alignment detection (CENTER / LEFT)
+- Aspect ratio preserved, balanced 5pt top/bottom margins
+- Parallel batch processing (ThreadPoolExecutor)
+- **Single PDF signing with preview** (web)
+- **Bulk signing** with progress tracking (web)
+
+---
+
+## Quick Start (CLI)
 
 ```bash
-python -m venv .venv
-source .venv/bin/activate
-
+# Install dependencies
 pip install pymupdf pillow numpy
-```
 
----
-
-## 🚀 Penggunaan
-
-```bash
+# Run
 python main.py \
-  --input  ./pdf_input \
-  --output ./pdf_output \
+  --input  ./input \
+  --output ./output \
   --name   "Nama Penandatangan" \
   --signature ./tanda_tangan.png
 ```
 
-### Argumen
+### Arguments
 
-| Argumen       | Wajib | Default       | Keterangan                                                   |
-|---------------|-------|---------------|--------------------------------------------------------------|
-| `--input`     | ❌    | `./input`     | Folder yang berisi file PDF sumber                           |
-| `--output`    | ❌    | `./output`    | Folder tujuan untuk menyimpan PDF hasil (dibuat otomatis)    |
-| `--name`      | ✅    | —             | Teks nama yang muncul di bawah placeholder (sebagai acuan Y) |
-| `--signature` | ✅    | —             | Path ke file gambar tanda tangan (PNG/JPG)                   |
-| `--workers`   | ❌    | auto          | Jumlah thread paralel (`min(8, cpu_count)`)                  |
+| Argument     | Required | Default   | Description                        |
+|-------------|----------|-----------|------------------------------------|
+| `--input`   | No       | `./input` | Folder with source PDFs            |
+| `--output`  | No       | `./output`| Output folder (auto-created)       |
+| `--name`    | **Yes**  | —         | Signer name text below placeholder |
+| `--signature`| **Yes** | —         | Path to signature image (PNG/JPG)  |
+| `--workers` | No       | auto      | Parallel threads (min(8, cpu_count))|
 
-### Contoh
+### Wrappers
 
 ```bash
-python main.py \
-  --input  ./dokumen \
-  --output ./dokumen_signed \
-  --name   "Budi Santoso" \
-  --signature ./ttd_budi.png \
-  --workers 4
+# Interactive prompts with defaults
+./run_signature.sh
+
+# Or non-interactive
+./run_signature.sh ./input ./output "Nama" ./ttd.png
+```
+
+Windows: `run_signature.bat` or `run_signature.ps1`
+
+---
+
+## Quick Start (Web)
+
+### Development
+
+```bash
+# Terminal 1: Backend
+pip install fastapi uvicorn
+uvicorn web.app:app --reload --port 8000
+
+# Terminal 2: Frontend (Svelte 5)
+cd frontend
+npm install
+npm run dev
+```
+
+Open `http://localhost:5173` — the Vite dev server proxies `/api` to FastAPI.
+
+### Production (Podman)
+
+```bash
+podman build -f deploy/Containerfile -t pdf-signer .
+podman-compose --env-file deploy/.env up -d
+
+# With TLS (Caddy reverse proxy)
+podman-compose --env-file .env.prod --profile production up -d
 ```
 
 ---
 
-## 🗂️ Struktur Direktori
+## Project Structure
 
 ```
 add_signature_to_pdf/
-├── main.py           # Script utama
-├── README.md         # Dokumentasi ini
-├── test_main.py      # Smoke test untuk CLI dan helper utama
-├── pdf_input/        # Contoh: folder PDF sumber (buat sendiri)
-└── pdf_output/       # Contoh: folder output (dibuat otomatis)
+├── src/
+│   ├── core/              # Pure domain logic (zero I/O)
+│   │   ├── models.py      # Data classes, constants
+│   │   ├── layout.py      # PageLayout: text parsing, alignment detection
+│   │   ├── dimensions.py  # compute_img_dimensions()
+│   │   ├── position.py    # compute_signature_position()
+│   │   └── transparency.py# make_transparent() — PIL in, PIL out
+│   ├── pdf/               # PDF I/O operations
+│   │   ├── writer.py      # remove_placeholder, insert_image (stream-based)
+│   │   └── space_finder.py# Space and name detection helpers
+│   └── processing/
+│       ├── pipeline.py    # process_pdf(bytes → bytes)
+│       └── batch.py       # Directory-based batch processing (CLI)
+├── web/                   # FastAPI backend
+│   ├── app.py             # FastAPI app factory
+│   ├── dependencies.py    # Auth (env-toggleable API key)
+│   ├── session.py         # In-memory task store
+│   └── routers/
+│       ├── sign.py        # POST /api/sign
+│       ├── bulk.py        # POST /api/bulk/sign + status + download
+│       └── preview.py     # POST /api/preview/detect + /confirm
+├── cli/
+│   ├── main.py            # CLI entry point (argparse → batch)
+│   └── wrappers/          # Shell wrappers
+├── frontend/              # Svelte 5 SPA
+│   └── src/
+│       ├── App.svelte
+│       ├── lib/api.js     # API client
+│       └── components/    # UploadForm, PdfPreview, BatchProgress
+├── deploy/
+│   ├── Containerfile      # Multi-stage podman build
+│   ├── podman-compose.yml
+│   ├── .env.example
+│   └── Caddyfile          # TLS reverse proxy config
+├── main.py                # Shim → cli.main (backward compat)
+├── pyproject.toml
+└── test_main.py
 ```
 
 ---
 
-## 🧪 Testing
+## API Endpoints
 
-Smoke test dijalankan dengan:
+| Method | Path | Description |
+|--------|------|-------------|
+| POST | `/api/sign` | Sign single PDF (sync) |
+| POST | `/api/preview/detect` | Detect placeholder positions |
+| POST | `/api/preview/confirm` | Sign with confirmed placement |
+| POST | `/api/bulk/sign` | Start bulk signing task |
+| GET | `/api/bulk/tasks/{id}/status` | Poll bulk progress |
+| GET | `/api/bulk/tasks/{id}/download` | Download ZIP of all signed PDFs |
+| GET | `/api/bulk/tasks/{id}/download/{file}` | Download single signed PDF |
+
+Auth: send `X-API-Key` header when `AUTH_REQUIRED=true`.
+
+---
+
+## Configuration
+
+### Environment Variables
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `APP_ENV` | `development` | Toggles debug mode, CORS |
+| `AUTH_REQUIRED` | `false` | Require API key on all endpoints |
+| `API_KEY` | — | Validated against X-API-Key header |
+| `MAX_UPLOAD_SIZE_MB` | `50` | Upload limit |
+| `CLEANUP_INTERVAL_MINUTES` | `30` | Expired task cleanup interval |
+| `TASK_TTL_MINUTES` | `60` | Task retention duration |
+| `PORT` | `8000` | Server port |
+| `DOMAIN` | `localhost` | Used by Caddy for TLS cert |
+
+### Signing Constants (src/core/models.py)
+
+| Constant | Default | Description |
+|----------|---------|-------------|
+| `PLACEHOLDER` | `{{SIGNATURE}}` | Placeholder text |
+| `LEFT_MARGIN` | `15` pt | Left margin for LEFT alignment |
+| `SPACE_HEIGHT_FACTOR` | `0.90` | % of space used for image |
+| `SPACE_TOP_MARGIN` | `2` pt | Top margin within space |
+| `SPACE_BOTTOM_MARGIN` | `2` pt | Bottom margin within space |
+| `ALIGN_TOLERANCE` | `8` pt | Alignment detection tolerance |
+| `MIN_HEIGHT_FACTOR` | `1.0` | Min height = placeholder × factor |
+| `FALLBACK_IMG_HEIGHT` | `60` pt | Fallback height when no name found |
+
+---
+
+## Testing
 
 ```bash
-python -m unittest test_main.py
+python -m unittest test_main.py -v
 ```
 
-Test ini memverifikasi:
-- `main._get_image_aspect_ratio()`
-- `main.make_signature_transparent()`
-- behavior CLI ketika folder input kosong
-
 ---
 
-## ⚙️ Cara Kerja
+## License
 
-```
-PDF Input
-   │
-   ▼
-[Buka setiap halaman]
-   │
-   ├── Cari teks {{SIGNATURE}}
-   │       │
-   │       ├── Cari ruang di atas dan bawah placeholder
-   │       ├── Hitung tinggi agar margin 5pt + 5pt
-   │       ├── Deteksi alignment (CENTER / LEFT)
-   │       ├── Hapus placeholder (redaction putih)
-   │       └── Sisipkan gambar tanda tangan transparan
-   │
-   └── Simpan ke folder output
-```
-
-### Penjelasan Placeholder
-
-Tempatkan teks `{{SIGNATURE}}` di dokumen Word/PDF Anda persis di posisi tanda tangan yang diinginkan. Script akan:
-
-1. Menemukan posisi `{{SIGNATURE}}`
-2. Mendeteksi ruang kosong di atas dan di bawah placeholder
-3. Menghitung tinggi gambar agar margin atas dan bawah = 5pt
-4. Menghapus placeholder (redaction putih)
-5. Menyisipkan gambar tanda tangan di lokasi yang dihitung
-
----
-
-## 🔧 Konfigurasi (di dalam `main.py`)
-
-| Konstanta           | Default | Keterangan                                              |
- |--------------------|---------|---------------------------------------------------------|
- | `PLACEHOLDER`      | `{{SIGNATURE}}` | Teks penanda posisi tanda tangan              |
- | `LEFT_MARGIN`      | `15` pt | Jarak dari kiri saat alignment LEFT                 |
- | `SPACE_HEIGHT_FACTOR`| `0.90`  | Persentase tinggi ruang yang dipakai (90%)          |
- | `SPACE_TOP_MARGIN` | `2` pt  | Margin di atas ruang gambar                        |
- | `SPACE_BOTTOM_MARGIN`| `2` pt  | Margin di bawah ruang gambar                       |
- | `TOP_PADDING`      | `2` pt  | Padding atas gambar jika tidak ada ruang          |
- | `ALIGN_TOLERANCE`  | `8` pt  | Toleransi piksel untuk deteksi alignment           |
- | `MIN_HEIGHT_FACTOR`| `1.0`   | Tinggi minimum gambar = tinggi placeholder × faktor |
-
----
-
-## 📝 Catatan
-
-- Gambar tanda tangan sebaiknya berlatar putih atau transparan.
-- Script akan membuat versi transparan dari gambar tanda tangan secara otomatis di folder temp sistem, dan menghapusnya setelah selesai.
-- Jika tidak ada teks nama di bawah placeholder, tinggi gambar akan di-fallback ke **60 pt**.
-- Margin atas dan bawah gambar secara otomatis dihitung untuk **5pt yang sama** di kedua sisi.
-- Script aman dijalankan berulang kali — folder output dibuat otomatis jika belum ada.
-
----
-
-## 📄 Lisensi
-
-MIT License — bebas digunakan dan dimodifikasi.
+MIT

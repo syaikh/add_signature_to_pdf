@@ -1,0 +1,24 @@
+[Unit]
+Description=PDF Signer Web App (Bare Metal)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=1000
+Group=1000
+WorkingDirectory=/opt/pdf-signer
+
+# Activate venv and run uvicorn
+ExecStart=/opt/pdf-signer/.venv/bin/uvicorn web.app:app --host 127.0.0.1 --port 8000
+Restart=on-failure
+RestartSec=5
+
+# Hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/opt/pdf-signer
+
+[Install]
+WantedBy=multi-user.target

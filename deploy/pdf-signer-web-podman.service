@@ -1,0 +1,26 @@
+[Unit]
+Description=PDF Signer Web App (Podman)
+After=network-online.target network.target
+Wants=network-online.target
+
+[Service]
+Type=forking
+User=1000
+Group=1000
+WorkingDirectory=/opt/pdf-signer
+
+# Start compose stack
+ExecStart=/usr/bin/podman-compose -f deploy/podman-compose.yml --env-file .env up -d
+
+# Stop compose stack
+ExecStop=/usr/bin/podman-compose -f deploy/podman-compose.yml down
+
+Restart=on-failure
+RestartSec=10
+
+# Hardening
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
