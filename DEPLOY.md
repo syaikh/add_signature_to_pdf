@@ -1,85 +1,351 @@
 # Deployment Guide — PDF Signer
 
-This document covers **four deployment scenarios**:
+This guide covers **three deployment methods**:
 
-1. [CLI — Bare Metal (any machine)](#1-cli-bare-metal)
-2. [Web — Bare Metal (VPS without containers)](#2-web-bare-metal)
-3. [Web — Podman (recommended for VPS)](#3-web-podman-recommended)
-4. [CLI — Podman (headless batch processing)](#4-cli-podman)
+1. **[Web — Podman save/load (recommended)](#1-web--podman-saveload-recommended)**  
+   Build the container on your laptop, copy it as a file to the VPS. No git, no npm, no Python venv on the server needed.
+
+2. **[Web — Bare Metal (no containers)](#2-web--bare-metal-no-containers)**  
+   Run the FastAPI server directly on the machine. Requires Python + Node.js on the server.
+
+3. **[CLI — Bare Metal (any machine)](#3-cli--bare-metal-any-machine)**  
+   Just the command-line signing tool, no web server.
 
 ---
 
 ## Prerequisites
 
-| Scenario | Requires |
-|----------|----------|
-| CLI (bare metal) | Python 3.10+, pip |
-| Web (bare metal) | Python 3.10+, pip, Node.js 20+ |
-| Web (Podman) | Podman 4+, podman-compose |
-| CLI (Podman) | Podman 4+ |
-
-**Hardware minimum:** 1 CPU core, 512 MB RAM, 1 GB disk.
-**Hardware recommended:** 2 CPU cores, 1 GB RAM, 10 GB disk (for concurrent signing).
+| Scenario | What you need |
+|----------|---------------|
+| **Option 1** (Recommended) | Your computer + a VPS. Both need **Podman** installed. |
+| **Option 2** | A VPS with Python 3.10+, Node.js 20+, pip. |
+| **Option 3** | Any machine with Python 3.10+ and pip. |
 
 ---
 
-## 1. CLI — Bare Metal
+## 1. Web — Podman Save/Load (Recommended)
 
-### 1.1 — Transfer Source Code
+This method builds a complete container image on **your local machine**, saves it to a single file, copies that file to the VPS, and loads it there. **No source code, no git, no npm, no Python venv ever touches the VPS.**
+
+### Step-by-Step
+
+---
+
+### Step 1: Install Podman on Both Machines
+
+**Your local machine (laptop/desktop):**
 
 ```bash
-# Option A: Clone from git (if hosted remotely)
-git clone https://github.com/YOUR_USER/add_signature_to_pdf.git /opt/pdf-signer
-cd /opt/pdf-signer
+# Linux (Debian/Ubuntu)
+sudo apt update && sudo apt install -y podman podman-compose
 
-# Option B: Copy from local machine to VPS
+# Linux (Fedora)
+sudo dnf install -y podman podman-compose
+
+# macOS
+brew install podman
+podman machine init
+podman machine start
+
+# Windows
+# Download Podman Desktop from https://podman.io/
+```
+
+**The VPS (remote server):**
+
+Same commands as above. If you use SSH to access your VPS, run these commands there.
+
+Verify Podman is installed on both:
+
+```bash
+podman version
+# You should see something like: "podman version 4.x.x"
+```
+
+---
+
+### Step 2: Build the Container Image (on your local machine)
+
+Run this command **on your laptop**, inside the project folder:
+
+```bash
+cd /path/to/add_signature_to_pdf
+podman build -f deploy/Containerfile -t pdf-signer .
+```
+
+What this does:
+- Reads the `Containerfile` (a recipe for building the image)
+- Downloads all necessary pieces (Python, Node.js, etc.)
+- Installs dependencies
+- Builds the frontend (Svelte app)
+- Packages everything into a reusable **container image** named `pdf-signer`
+
+This will take **1-3 minutes** the first time. Subsequent builds are faster (cached layers).
+
+---
+
+### Step 3: Save the Image to a File (on your local machine)
+
+```bash
+podman save -o pdf-signer.tar pdf-signer
+```
+
+What this does: Creates a single file called `pdf-signer.tar` containing the entire container image.
+
+Check the file size:
+
+```bash
+ls -lh pdf-signer.tar
+# Expected: ~400-600 MB
+```
+
+---
+
+### Step 4: Copy the tar File to Your VPS
+
+Use `scp` (secure copy). Replace `user@your-server-ip` with your actual VPS details:
+
+```bash
+scp pdf-signer.tar user@your-server-ip:/tmp/
+```
+
+You will be prompted for your SSH password. The transfer may take a few minutes.
+
+> **Don't have `scp`?** Alternative: upload via SFTP (FileZilla, Cyberduck) or any file manager your VPS provider gives you.
+
+---
+
+### Step 5: SSH into Your VPS
+
+```bash
+ssh user@your-server-ip
+```
+
+All remaining commands run **on the VPS**.
+
+---
+
+### Step 6: Load the Image on the VPS
+
+```bash
+podman load -i /tmp/pdf-signer.tar
+```
+
+Verify it loaded:
+
+```bash
+podman images
+# You should see "localhost/pdf-signer" in the list
+```
+
+---
+
+### Step 7: Set Up the Project Folder
+
+Create a folder for the project on the VPS and copy the necessary config files:
+
+```bash
+mkdir -p /opt/pdf-signer
+```
+
+You need to create these two files in `/opt/pdf-signer/`:
+
+**File 1: `podman-compose.yml`** — Tells Podman how to run the container.
+
+Create it:
+
+```bash
+cat > /opt/pdf-signer/podman-compose.yml << 'COMPOSE'
+version: "3.9"
+
+services:
+  app:
+    image: pdf-signer:latest
+    ports:
+      - "${PORT:-8000}:8000"
+    environment:
+      - APP_ENV=${APP_ENV:-development}
+      - AUTH_REQUIRED=${AUTH_REQUIRED:-false}
+      - API_KEY=${API_KEY:-}
+      - MAX_UPLOAD_SIZE_MB=${MAX_UPLOAD_SIZE_MB:-50}
+      - CLEANUP_INTERVAL_MINUTES=${CLEANUP_INTERVAL_MINUTES:-30}
+      - TASK_TTL_MINUTES=${TASK_TTL_MINUTES:-60}
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp:noexec,nosuid,size=256M
+    restart: unless-stopped
+
+  proxy:
+    image: docker.io/library/caddy:2
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+    environment:
+      - DOMAIN=${DOMAIN:-localhost}
+    restart: unless-stopped
+    profiles:
+      - production
+    depends_on:
+      - app
+
+volumes:
+  caddy_data:
+COMPOSE
+```
+
+**File 2: `Caddyfile`** — The web server that handles HTTPS automatically.
+
+Create it:
+
+```bash
+cat > /opt/pdf-signer/Caddyfile << 'CADDY'
+{$DOMAIN:localhost} {
+    reverse_proxy app:8000 {
+        trusted_proxies private_ranges
+    }
+
+    header {
+        X-Content-Type-Options "nosniff"
+        X-Frame-Options "DENY"
+        X-XSS-Protection "1; mode=block"
+        Referrer-Policy "no-referrer"
+        Permissions-Policy "camera=(), microphone=(), geolocation=()"
+    }
+
+    rate_limit {
+        zone api {
+            key {remote_host}
+            events 100
+            window 1m
+        }
+    }
+
+    log {
+        output file /data/access.log {
+            roll_size 50mb
+            roll_keep 5
+        }
+    }
+
+    encode gzip
+}
+CADDY
+```
+
+---
+
+### Step 8: Create the Environment File
+
+```bash
+cat > /opt/pdf-signer/.env << 'ENV'
+APP_ENV=production
+AUTH_REQUIRED=true
+API_KEY=<YOUR_SECRET_KEY>
+DOMAIN=localhost
+PORT=8000
+MAX_UPLOAD_SIZE_MB=50
+CLEANUP_INTERVAL_MINUTES=30
+TASK_TTL_MINUTES=60
+ENV
+```
+
+> **Important:** Replace `<YOUR_SECRET_KEY>` with a random key. Run this command to generate one:
+> ```bash
+> python3 -c "import secrets; print(secrets.token_hex(32))"
+> ```
+
+---
+
+### Step 9: Start the Web Server
+
+```bash
+cd /opt/pdf-signer
+podman-compose --env-file .env up -d
+```
+
+The `-d` flag means "detached" — the server keeps running in the background.
+
+---
+
+### Step 10: Verify It's Running
+
+```bash
+# Check if the container started
+podman ps
+# You should see a container named "pdf-signer_app_1"
+
+# Test the API
+curl http://localhost:8000/api/sign -X POST \
+  -F "pdf=@/path/to/some/file.pdf" \
+  -F "signature_image=@/path/to/signature.png" \
+  -F "signer_name=Test"
+```
+
+**If the API returns a signed PDF:** It works.
+
+**If you set `DOMAIN` to a real domain (e.g., `sign.example.com`):** Start with TLS:
+
+```bash
+podman-compose --env-file .env --profile production up -d
+```
+
+This also starts Caddy, which automatically gets a free HTTPS certificate from Let's Encrypt.
+
+---
+
+### Step 11: Make It Start Automatically on Boot
+
+```bash
+# Allow your user to run background services
+sudo loginctl enable-linger $(whoami)
+
+# Save the container as a systemd service
+podman generate systemd --new --name pdf-signer_app_1 > ~/.config/systemd/user/pdf-signer-web.service
+systemctl --user daemon-reload
+systemctl --user enable --now pdf-signer-web.service
+```
+
+Now the web server starts automatically when the VPS reboots.
+
+---
+
+### How to Update the Image Later
+
+When you make changes to the code and want to deploy the updated version:
+
+```bash
+# On your local machine
+cd /path/to/add_signature_to_pdf
+git pull                          # get latest code
+podman build -f deploy/Containerfile -t pdf-signer .  # rebuild
+podman save -o pdf-signer.tar pdf-signer              # save to file
+scp pdf-signer.tar user@vps:/tmp/                      # copy to VPS
+
+# On the VPS
+podman load -i /tmp/pdf-signer.tar                     # load new image
+podman-compose --env-file .env up -d                   # restart with new image
+```
+
+---
+
+## 2. Web — Bare Metal (No Containers)
+
+Use this if you cannot install Podman on the VPS. You need **Python 3.10+** and **Node.js 20+** installed.
+
+### Step 1 — Transfer Source Code
+
+```bash
+# From your local machine, copy the project to the VPS
 rsync -avz --exclude '.venv' --exclude '__pycache__' --exclude 'node_modules' \
   ./add_signature_to_pdf/ user@vps:/opt/pdf-signer/
 ```
 
-### 1.2 — Install System Dependencies
-
-```bash
-# Debian / Ubuntu
-sudo apt update && sudo apt install -y python3 python3-pip python3-venv
-
-# Fedora / RHEL
-sudo dnf install -y python3 python3-pip
-```
-
-### 1.3 — Install Python Dependencies
-
-```bash
-cd /opt/pdf-signer
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
-```
-
-### 1.4 — Run
-
-```bash
-# Single directory batch
-.venv/bin/python main.py \
-  --input  ./input \
-  --output ./output \
-  --name   "Nama Penandatangan" \
-  --signature ./tanda_tangan.png \
-  --workers 4
-```
-
-**Cron job for recurring signing:**
-
-```bash
-# Run every hour
-echo "*/60 * * * * cd /opt/pdf-signer && .venv/bin/python main.py --input ./incoming --output ./signed --name 'Admin' --signature ./sig.png --workers 2 >> /var/log/pdf-signer.log 2>&1" | sudo crontab -u pdfsigner -
-```
-
----
-
-## 2. Web — Bare Metal
-
-### 2.1 — Transfer & Install Python Dependencies
+### Step 2 — Install Python Dependencies
 
 ```bash
 cd /opt/pdf-signer
@@ -88,61 +354,68 @@ source .venv/bin/activate
 pip install -r requirements-web.txt
 ```
 
-### 2.2 — Build Frontend
+### Step 3 — Build the Frontend
 
 ```bash
 cd frontend
 npm install
-npm run build    # outputs to ../web/static/
+npm run build    # This creates the web/static/ folder
 cd ..
 ```
 
-### 2.3 — Configure Environment
+### Step 4 — Configure Environment
 
 ```bash
 cp deploy/.env.example .env
-# Edit .env with your settings:
-#   APP_ENV=production
-#   AUTH_REQUIRED=true
-#   API_KEY=<generate a 64-char random string>
 ```
 
-Generate a secure API key:
+Edit `.env` using a text editor (like `nano .env`). Set at minimum:
+
+```
+APP_ENV=production
+AUTH_REQUIRED=true
+API_KEY=<your-generated-key>
+```
+
+Generate an API key:
 
 ```bash
 python3 -c "import secrets; print(secrets.token_hex(32))"
 ```
 
-### 2.4 — Run with Systemd
+### Step 5 — Run the Server
 
 ```bash
+.venv/bin/uvicorn web.app:app --host 0.0.0.0 --port 8000
+```
+
+To keep it running after you close SSH, use **tmux** or **systemd**:
+
+```bash
+# Option A: tmux (quick & simple)
+tmux new -s pdf-signer
+.venv/bin/uvicorn web.app:app --host 0.0.0.0 --port 8000
+# Press Ctrl+B then D to detach
+# Reattach later with: tmux attach -t pdf-signer
+
+# Option B: systemd (professional, auto-starts on boot)
 sudo cp deploy/pdf-signer-web-baremetal.service /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now pdf-signer-web-baremetal
 ```
 
-Check status:
+### Step 6 — Set Up HTTPS (Nginx)
 
 ```bash
-sudo systemctl status pdf-signer-web-baremetal
-journalctl -u pdf-signer-web-baremetal -f
+sudo apt install -y nginx certbot python3-certbot-nginx
 ```
 
-### 2.5 — Set Up Reverse Proxy (Nginx example)
+Create `/etc/nginx/sites-available/pdf-signer`:
 
 ```nginx
 server {
     listen 80;
     server_name sign.example.com;
-    return 301 https://$server_name$request_uri;
-}
-
-server {
-    listen 443 ssl;
-    server_name sign.example.com;
-
-    ssl_certificate /etc/letsencrypt/live/sign.example.com/fullchain.pem;
-    ssl_certificate_key /etc/letsencrypt/live/sign.example.com/privkey.pem;
 
     client_max_body_size 50M;
 
@@ -157,222 +430,95 @@ server {
 ```
 
 ```bash
-# Obtain TLS cert
-sudo apt install -y certbot python3-certbot-nginx
+sudo ln -s /etc/nginx/sites-available/pdf-signer /etc/nginx/sites-enabled/
+sudo nginx -t
+sudo systemctl reload nginx
 sudo certbot --nginx -d sign.example.com
 ```
 
 ---
 
-## 3. Web — Podman (Recommended)
+## 3. CLI — Bare Metal (Any Machine)
 
-This is the **recommended production deployment** — self-contained, rootless, no system package conflicts.
+Use this if you only need to sign PDFs from the command line.
 
-### 3.1 — Install Podman & podman-compose
+### Step 1 — Transfer Source Code
+
+```bash
+# From your local machine
+rsync -avz --exclude '.venv' --exclude '__pycache__' --exclude 'node_modules' \
+  ./add_signature_to_pdf/ user@vps:/opt/pdf-signer/
+```
+
+### Step 2 — Install Python
 
 ```bash
 # Debian / Ubuntu
-sudo apt update && sudo apt install -y podman podman-compose
+sudo apt update && sudo apt install -y python3 python3-pip python3-venv
 
-# Fedora / RHEL (podman-compose via pip)
-sudo dnf install -y podman
-pip3 install podman-compose
+# Fedora / RHEL
+sudo dnf install -y python3 python3-pip
 ```
 
-Verify:
-
-```bash
-podman version
-podman-compose version
-```
-
-### 3.2 — Enable Rootless Podman (VPS setup)
-
-```bash
-# Allow user to run rootless containers with lingering
-sudo loginctl enable-linger $(whoami)
-
-# Check cgroup v2 is enabled
-cat /sys/fs/cgroup/cgroup.controllers
-```
-
-### 3.3 — Transfer Source Code
-
-```bash
-# On your local machine
-rsync -avz --exclude '.venv' --exclude '__pycache__' --exclude 'node_modules' --exclude '.git' \
-  ./add_signature_to_pdf/ user@vps:/opt/pdf-signer/
-
-# On VPS
-cd /opt/pdf-signer
-```
-
-### 3.4 — Configure Environment
-
-```bash
-cp deploy/.env.example .env
-```
-
-Edit `.env`:
-
-```bash
-APP_ENV=production
-AUTH_REQUIRED=true
-API_KEY=<64-char-hex-key>
-DOMAIN=sign.example.com
-```
-
-Generate the API key:
-
-```bash
-python3 -c "import secrets; print(secrets.token_hex(32))"
-```
-
-### 3.5 — Build and Start
-
-```bash
-# Build the container image
-podman build -f deploy/Containerfile -t pdf-signer .
-
-# Start without TLS (for testing behind your own reverse proxy)
-podman-compose --env-file .env up -d
-
-# Start with TLS (Caddy auto-provisions Let's Encrypt certs)
-podman-compose --env-file .env --profile production up -d
-```
-
-Verify:
-
-```bash
-curl -s http://localhost:8000/api/health
-# Wait for Caddy TLS
-curl -s https://sign.example.com/api/health
-```
-
-### 3.6 — Systemd Service (Auto-start on Boot)
-
-```bash
-# Generate systemd unit from the running container
-podman generate systemd --new --name pdf-signer_app_1 > ~/.config/systemd/user/pdf-signer-web.service
-systemctl --user daemon-reload
-systemctl --user enable --now pdf-signer-web.service
-
-# Enable user service on boot (run this as root once)
-sudo loginctl enable-linger $(whoami)
-```
-
-### 3.7 — Monitoring & Logs
-
-```bash
-# Container logs
-podman logs -f pdf-signer_app_1
-
-# Systemd journal
-journalctl --user -u pdf-signer-web -f
-
-# Resource usage
-podman stats pdf-signer_app_1
-```
-
-### 3.8 — Updates
+### Step 3 — Install Dependencies
 
 ```bash
 cd /opt/pdf-signer
-git pull                                    # pull latest code
-podman build -f deploy/Containerfile -t pdf-signer .  # rebuild image
-podman-compose --env-file .env up -d        # restart with new image
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
 ```
 
----
-
-## 4. CLI — Podman
-
-For headless batch processing where you don't want to install Python on the host.
-
-### 4.1 — Build the Image
+### Step 4 — Run
 
 ```bash
-cd /opt/pdf-signer
-podman build -f deploy/Containerfile -t pdf-signer .
+# Place PDFs in an input folder and run:
+.venv/bin/python main.py \
+  --input  ./input \
+  --output ./output \
+  --name   "Nama Penandatangan" \
+  --signature ./tanda_tangan.png \
+  --workers 4
 ```
 
-### 4.2 — Run One-off Signing
+### Scheduled Runs (Cron)
+
+To run the signing every hour automatically:
 
 ```bash
-podman run --rm \
-  -v ./input:/input:Z \
-  -v ./output:/output:Z \
-  pdf-signer \
-  python -m cli.main \
-    --input /input \
-    --output /output \
-    --name "Nama" \
-    --signature /app/web/static/sig.png
+# Edit your crontab
+crontab -e
 ```
 
-(The `:Z` flag is for SELinux — omit if not using SELinux.)
+Add this line:
 
-### 4.3 — Systemd Timer for Scheduled Batch
-
-Create `deploy/pdf-signer-cli.service`:
-
-```ini
-[Unit]
-Description=PDF Signer CLI Batch
-
-[Service]
-Type=oneshot
-ExecStart=podman run --rm \
-  -v /opt/pdf-signer/input:/input:Z \
-  -v /opt/pdf-signer/output:/output:Z \
-  pdf-signer \
-  python -m cli.main --input /input --output /output --name "Admin" --signature /app/web/static/sig.png
 ```
-
-Create `deploy/pdf-signer-cli.timer`:
-
-```ini
-[Unit]
-Description=Run PDF Signer CLI every hour
-
-[Timer]
-OnCalendar=hourly
-Persistent=true
-
-[Install]
-WantedBy=timers.target
-```
-
-```bash
-sudo cp deploy/pdf-signer-cli.service /etc/systemd/system/
-sudo cp deploy/pdf-signer-cli.timer /etc/systemd/system/
-sudo systemctl daemon-reload
-sudo systemctl enable --now pdf-signer-cli.timer
+0 * * * * cd /opt/pdf-signer && .venv/bin/python main.py --input ./incoming --output ./signed --name "Admin" --signature ./sig.png --workers 2 >> /var/log/pdf-signer.log 2>&1
 ```
 
 ---
 
 ## Security Checklist
 
-| Item | Status |
-|------|--------|
-| API authentication enabled (`AUTH_REQUIRED=true`) | ☐ |
-| API key is a strong random hex string (64+ chars) | ☐ |
-| HTTPS enforced (Caddy or Nginx + Let's Encrypt) | ☐ |
-| Firewall: only ports 80/443 open | ☐ |
-| Container runs as non-root user (`USER appuser`) | ☐ |
-| Filesystem is read-only except tmpfs | ☐ |
-| Rate limiting enabled on API | ☐ |
-| Upload size limited (`MAX_UPLOAD_SIZE_MB`) | ☐ |
-| Expired task cleanup enabled | ☐ |
-| No secrets in git or container image | ☐ |
+Before exposing the web app to the internet, verify each:
 
-Verify firewall:
+| Item | How to check |
+|------|--------------|
+| API authentication enabled | `.env` has `AUTH_REQUIRED=true` |
+| API key is a strong random hex string | Generated with `secrets.token_hex(32)` (64 chars) |
+| HTTPS is enforced | Visit `https://your-domain.com` — no security warnings |
+| Firewall blocks unused ports | `sudo ufw status` — only 22, 80, 443 open |
+| Container runs as non-root | Already set in `Containerfile` (`USER appuser`) |
+| Upload size is limited | `.env` has `MAX_UPLOAD_SIZE_MB=50` |
+| Expired tasks are cleaned up | `.env` has `CLEANUP_INTERVAL_MINUTES=30` |
+
+### Set Up the Firewall
 
 ```bash
+# Ubuntu / Debian
+sudo ufw allow 22/tcp
 sudo ufw allow 80/tcp
 sudo ufw allow 443/tcp
-sudo ufw allow 22/tcp
 sudo ufw enable
 sudo ufw status
 ```
@@ -381,16 +527,16 @@ sudo ufw status
 
 ## Environment Variables Reference
 
-| Variable | Default | Required | Description |
-|----------|---------|----------|-------------|
-| `APP_ENV` | `development` | No | `development` or `production` |
-| `AUTH_REQUIRED` | `false` | No | Require `X-API-Key` header |
-| `API_KEY` | — | If auth on | 64-char hex key for auth |
-| `DOMAIN` | `localhost` | If TLS | Domain for Caddy TLS cert |
-| `PORT` | `8000` | No | Container port mapping |
-| `MAX_UPLOAD_SIZE_MB` | `50` | No | Max upload file size (MB) |
-| `CLEANUP_INTERVAL_MINUTES` | `30` | No | Expired task cleanup interval |
-| `TASK_TTL_MINUTES` | `60` | No | Task retention duration |
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `APP_ENV` | `development` | `development` or `production` |
+| `AUTH_REQUIRED` | `false` | Set to `true` to require API key |
+| `API_KEY` | — | Your secret key (generate with `secrets.token_hex(32)`) |
+| `DOMAIN` | `localhost` | Your domain name (e.g., `sign.example.com`) |
+| `PORT` | `8000` | Port the container listens on |
+| `MAX_UPLOAD_SIZE_MB` | `50` | Maximum file upload size |
+| `CLEANUP_INTERVAL_MINUTES` | `30` | How often to clean up old signing tasks |
+| `TASK_TTL_MINUTES` | `60` | How long to keep completed tasks |
 
 ---
 
@@ -398,68 +544,62 @@ sudo ufw status
 
 ### "port is already allocated"
 
+Something else is using port 80 or 443. Stop the other service:
+
 ```bash
+sudo systemctl stop nginx    # if using Nginx
 podman-compose down
-# Wait 5 seconds
 podman-compose --env-file .env up -d
 ```
 
-### Container exits immediately
+### Container won't start
 
 ```bash
 podman logs pdf-signer_app_1
-# Common fix: rebuild with latest code
+```
+
+If it says "No module named 'fitz'", the image build failed. Rebuild:
+
+```bash
 podman build -f deploy/Containerfile -t pdf-signer .
 ```
 
-### SELinux blocking volume mounts
+### SELinux blocks file access
+
+If you see "Permission denied" errors with volumes, add `:Z` to the volume path or temporarily disable SELinux:
 
 ```bash
-# Use :Z flag on volume mounts, or disable SELinux for testing:
 sudo setenforce 0
 ```
 
-### "Cannot connect to the Docker daemon"
-
-This is a Podman deployment — you don't need Docker. Ensure `podman` and `podman-compose` are installed:
+### Can't connect to the web app
 
 ```bash
-which podman-compose
-podman info
-```
+# Check if the container is running
+podman ps
 
-### "No module named 'fitz'"
+# Check if it's listening
+curl http://localhost:8000/api/health
 
-The venv is missing PyMuPDF. Reinstall:
-
-```bash
-source .venv/bin/activate
-pip install -r requirements-web.txt
+# Check if firewall allows it
+sudo ufw status
 ```
 
 ---
 
-## Backup & Restore
+## Backup
 
-### What to Back Up
-
-| Item | Location | Frequency |
-|------|----------|-----------|
-| Environment config | `/opt/pdf-signer/.env` | Once (after setup) |
-| Signature image | `/opt/pdf-signer/*.png` | Once |
-| Input PDFs (optional) | `/opt/pdf-signer/input/` | As needed |
-| Caddy data (TLS certs) | `caddy_data` volume | Monthly |
-
-### Backup Commands
+What to back up from the VPS:
 
 ```bash
-# Back up config and signatures
+# Back up configuration
 tar czf pdf-signer-backup-$(date +%Y%m%d).tar.gz \
   /opt/pdf-signer/.env \
-  /opt/pdf-signer/*.png \
-  /opt/pdf-signer/*.jpeg
+  /opt/pdf-signer/Caddyfile
 
-# Back up Caddy TLS certs
+# Back up TLS certificates (if using Caddy)
 podman volume inspect caddy_data
-sudo tar czf caddy-backup-$(date +%Y%m%d).tar.gz /var/lib/containers/storage/volumes/caddy_data/_data/
+sudo tar czf caddy-backup-$(date +%Y%m%d).tar.gz /path/to/caddy_data/
 ```
+
+The container image itself is not critical — you can always rebuild it from your local machine.
