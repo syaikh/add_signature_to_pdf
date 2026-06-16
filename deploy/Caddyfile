@@ -1,36 +1,83 @@
-# Production Caddyfile — HTTPS reverse proxy for PDF Signer
-# Usage: DOMAIN=sign.example.com caddy run --config Caddyfile
-
 {$DOMAIN:localhost} {
-    # Only trusted X-API-Key requests hit the backend
     reverse_proxy app:8000 {
         trusted_proxies private_ranges
     }
 
-    # Security headers
     header {
-        # Prevent MIME type sniffing
         X-Content-Type-Options "nosniff"
-        # Prevent clickjacking
         X-Frame-Options "DENY"
-        # Enable XSS filter in older browsers
         X-XSS-Protection "1; mode=block"
-        # Referrer policy
         Referrer-Policy "no-referrer"
-        # Permissions policy (restrict browser features)
         Permissions-Policy "camera=(), microphone=(), geolocation=()"
+        Strict-Transport-Security "max-age=63072000; includeSubDomains; preload"
+        Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'"
     }
 
-    # Rate limit API endpoints: 100 requests/min per IP
     rate_limit {
-        zone api {
+        zone sign {
             key {remote_host}
-            events 100
+            events 10
+            window 1m
+        }
+        zone bulk {
+            key {remote_host}
+            events 3
+            window 1m
+        }
+        zone preview {
+            key {remote_host}
+            events 20
+            window 1m
+        }
+        zone status {
+            key {remote_host}
+            events 60
+            window 1m
+        }
+        zone download {
+            key {remote_host}
+            events 30
             window 1m
         }
     }
 
-    # Access & error logs
+    @sign_path {
+        path /api/sign*
+    }
+    @bulk_path {
+        path /api/bulk/sign*
+    }
+    @preview_path {
+        path /api/preview/*
+    }
+    @status_path {
+        path /api/bulk/tasks/*/status*
+    }
+    @download_path {
+        path /api/bulk/tasks/*/download*
+    }
+
+    handle @sign_path {
+        rate_limit zone sign
+        reverse_proxy app:8000
+    }
+    handle @bulk_path {
+        rate_limit zone bulk
+        reverse_proxy app:8000
+    }
+    handle @preview_path {
+        rate_limit zone preview
+        reverse_proxy app:8000
+    }
+    handle @status_path {
+        rate_limit zone status
+        reverse_proxy app:8000
+    }
+    handle @download_path {
+        rate_limit zone download
+        reverse_proxy app:8000
+    }
+
     log {
         output file /data/access.log {
             roll_size 50mb
@@ -38,10 +85,8 @@
         }
     }
 
-    # Compress static assets
     encode gzip
 
-    # 404 handler
     handle_errors {
         @404 {
             expression {http.error.status_code} == 404

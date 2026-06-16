@@ -1,12 +1,13 @@
 import asyncio
 import logging
+import os
+import shutil
+import tempfile
 import time
 import uuid
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Dict, Optional
-
-from PIL import Image
 
 log = logging.getLogger(__name__)
 
@@ -27,7 +28,9 @@ class BulkTask:
     failed: int = 0
     errors: Dict[str, str] = field(default_factory=dict)
     current_file: Optional[str] = None
-    results: Dict[str, bytes] = field(default_factory=dict)
+    temp_dir: Optional[str] = None
+    zip_path: Optional[str] = None
+    file_results: Dict[str, str] = field(default_factory=dict)
     created_at: float = field(default_factory=time.time)
 
 
@@ -35,14 +38,22 @@ class TaskStore:
     def __init__(self, ttl_minutes: int = 60):
         self._tasks: Dict[str, BulkTask] = {}
         self._ttl = ttl_minutes * 60
+        self._access_counts: Dict[str, int] = {}
+        self._access_limit = 100
 
     def create(self) -> BulkTask:
         task_id = uuid.uuid4().hex
-        task = BulkTask(task_id=task_id)
+        task_dir = tempfile.mkdtemp(prefix=f"bulk_{task_id}_")
+        task = BulkTask(task_id=task_id, temp_dir=task_dir)
         self._tasks[task_id] = task
         return task
 
-    def get(self, task_id: str) -> Optional[BulkTask]:
+    def get(self, task_id: str, check_rate_limit: bool = False) -> Optional[BulkTask]:
+        if check_rate_limit:
+            count = self._access_counts.get(task_id, 0) + 1
+            self._access_counts[task_id] = count
+            if count > self._access_limit:
+                return None
         return self._tasks.get(task_id)
 
     def cleanup_expired(self) -> None:
@@ -52,7 +63,10 @@ class TaskStore:
             if now - t.created_at > self._ttl
         ]
         for tid in expired:
-            del self._tasks[tid]
+            task = self._tasks.pop(tid, None)
+            if task and task.temp_dir and os.path.isdir(task.temp_dir):
+                shutil.rmtree(task.temp_dir, ignore_errors=True)
+                log.debug("Removed temp dir for task %s", tid)
         if expired:
             log.info("Cleaned up %d expired tasks", len(expired))
 

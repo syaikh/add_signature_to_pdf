@@ -2,13 +2,11 @@ import logging
 from typing import Optional
 
 import fitz
-from PIL import Image
 
 from src.core.dimensions import compute_img_dimensions
 from src.core.layout import PageLayout
 from src.core.models import PLACEHOLDER
 from src.core.position import compute_signature_position
-from src.core.transparency import image_to_png_bytes
 from src.pdf.space_finder import (
     find_nearest_rect_above,
     find_nearest_rect_below,
@@ -23,24 +21,25 @@ log = logging.getLogger(__name__)
 def process_pdf(
     pdf_bytes: bytes,
     signer_name: str,
-    signature_image: Image.Image,
+    image_bytes: bytes,
     aspect_ratio: float,
 ) -> bytes:
-    image_bytes = image_to_png_bytes(signature_image)
-
     doc = fitz.open(stream=pdf_bytes, filetype="pdf")
 
     try:
         for page_index, page in enumerate(doc.pages(), start=1):
-            layout = PageLayout(page)
-
             placeholder_rects = page.search_for(PLACEHOLDER)
+            if not placeholder_rects:
+                continue
+
+            layout = PageLayout(page)
             name_rects = page.search_for(signer_name)
 
-            all_text_rects = []
-            for block in layout.blocks:
-                for line in block.lines:
-                    all_text_rects.append(line.rect)
+            all_text_rects = [
+                line.rect
+                for block in layout.blocks
+                for line in block.lines
+            ]
 
             for ph_rect in placeholder_rects:
                 space_above = find_space_above_placeholder(ph_rect, all_text_rects)
@@ -93,7 +92,7 @@ def process_pdf(
                     page_index, len(placeholder_rects),
                 )
 
-        return doc.tobytes(garbage=4, deflate=True, clean=True)
+        return doc.tobytes(garbage=3, deflate=True, clean=True)
 
     finally:
         doc.close()

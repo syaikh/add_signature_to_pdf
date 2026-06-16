@@ -44,6 +44,9 @@ def process_directory(
     with Image.open(signature_path) as img:
         transparent_img = make_transparent(img)
 
+    from src.core.transparency import image_to_png_bytes
+    image_bytes = image_to_png_bytes(transparent_img)
+
     from src.core.models import MIN_LINE_WIDTH
     aspect_ratio = transparent_img.width / transparent_img.height if transparent_img.height else 1.0
 
@@ -60,7 +63,7 @@ def process_directory(
         for pdf_path in pdf_paths:
             fut = executor.submit(
                 _process_single,
-                pdf_path, output_dir, signer_name, transparent_img, aspect_ratio,
+                pdf_path, output_dir, signer_name, image_bytes, aspect_ratio,
             )
             future_map[fut] = pdf_path
 
@@ -84,7 +87,7 @@ def _process_single(
     pdf_path: str,
     output_dir: str,
     signer_name: str,
-    signature_image: Image.Image,
+    image_bytes: bytes,
     aspect_ratio: float,
 ) -> str:
     filename = os.path.basename(pdf_path)
@@ -93,7 +96,7 @@ def _process_single(
     with open(pdf_path, "rb") as f:
         pdf_bytes = f.read()
 
-    result_bytes = process_pdf(pdf_bytes, signer_name, signature_image, aspect_ratio)
+    result_bytes = process_pdf(pdf_bytes, signer_name, image_bytes, aspect_ratio)
 
     out_path = os.path.join(output_dir, filename)
     with open(out_path, "wb") as f:
