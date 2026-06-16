@@ -51,19 +51,23 @@
   }
 
   function startPolling() {
-    polling = setInterval(async () => {
+    let delay = 1000;
+    const poll = async () => {
       try {
         const status = await getBulkStatus(taskId);
         bulkStatus = status;
         if (status.status === 'completed' || status.status === 'failed') {
-          clearInterval(polling);
           polling = null;
+          return;
         }
+        delay = Math.min(delay * 1.5, 10000);
       } catch {
-        clearInterval(polling);
         polling = null;
+        return;
       }
-    }, 1000);
+      polling = setTimeout(poll, delay);
+    };
+    polling = setTimeout(poll, delay);
   }
 
   function handleDownload() {
@@ -80,7 +84,7 @@
     bulkStatus = null;
     error = '';
     if (polling) {
-      clearInterval(polling);
+      clearTimeout(polling);
       polling = null;
     }
   }

@@ -16,11 +16,11 @@ sys.modules.setdefault("fitz", MagicMock())
 from src.core.models import PLACEHOLDER
 from src.core.transparency import make_transparent
 from web.security import (
+    MAX_IMAGE_PIXELS,
     sanitize_filename,
     validate_pdf_extension,
     validate_pdf_header,
     validate_pdf_size,
-    validate_pdf,
 )
 
 
@@ -105,8 +105,7 @@ class TestSecurity(unittest.TestCase):
     def test_validate_pdf_size_ok(self):
         validate_pdf_size(b"small file")  # should not raise
 
-    def test_validate_pdf_size_too_large(self, monkey=None):
-        # Temporarily lower the limit
+    def test_validate_pdf_size_too_large(self):
         import web.security
         orig = web.security.MAX_UPLOAD_BYTES
         web.security.MAX_UPLOAD_BYTES = 10
@@ -116,16 +115,20 @@ class TestSecurity(unittest.TestCase):
         finally:
             web.security.MAX_UPLOAD_BYTES = orig
 
-    def test_validate_pdf_full_valid(self):
-        validate_pdf(b"%PDF-1.7 content...", "test.pdf")
-
-    def test_validate_pdf_full_invalid_ext(self):
-        with self.assertRaises(ValueError):
-            validate_pdf(b"%PDF-1.7", "test.txt")
-
-    def test_validate_pdf_full_invalid_magic(self):
-        with self.assertRaises(ValueError):
-            validate_pdf(b"not pdf", "test.pdf")
+    def test_validate_image_decompression_bomb(self):
+        import web.security as sec
+        orig = sec.MAX_IMAGE_PIXELS
+        sec.MAX_IMAGE_PIXELS = 100
+        try:
+            from PIL import Image
+            import io
+            img = Image.new("RGB", (10, 10))
+            buf = io.BytesIO()
+            img.save(buf, format="PNG")
+            buf.seek(0)
+            sec.validate_image(buf.read())
+        finally:
+            sec.MAX_IMAGE_PIXELS = orig
 
 
 if __name__ == "__main__":

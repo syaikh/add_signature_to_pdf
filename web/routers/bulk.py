@@ -147,14 +147,22 @@ async def bulk_download_file(task_id: str, filename: str):
         raise HTTPException(400, "Task belum selesai")
 
     file_path = task.file_results.get(filename)
-    if not file_path or not os.path.isfile(file_path):
+    if not file_path:
+        raise HTTPException(404, "File tidak ditemukan")
+
+    resolved = os.path.realpath(file_path)
+    expected_dir = os.path.realpath(task.temp_dir)
+    if not resolved.startswith(expected_dir + os.sep) and resolved != expected_dir:
+        raise HTTPException(403, "Akses ditolak")
+
+    if not os.path.isfile(resolved):
         raise HTTPException(404, "File tidak ditemukan")
 
     signed_name = secure_filename_for_download(
         filename.replace(".pdf", "") + "_signed.pdf"
     )
     return FileResponse(
-        path=file_path,
+        path=resolved,
         media_type="application/pdf",
         filename=signed_name,
     )

@@ -1,5 +1,7 @@
 from dataclasses import dataclass, field
-from typing import Any, List, Optional
+from typing import List, Optional
+
+import fitz
 
 PLACEHOLDER: str = "{{SIGNATURE}}"
 
@@ -11,7 +13,6 @@ TOP_PADDING: float = 2.0
 ALIGN_TOLERANCE: float = 8.0
 MIN_HEIGHT_FACTOR: float = 1.0
 FALLBACK_IMG_HEIGHT: float = 60.0
-TRANSPARENT_TMP_PREFIX: str = "transparent_"
 MIN_LINE_WIDTH: float = 10.0
 
 
@@ -23,8 +24,7 @@ class ParsedLine:
     line_y1: float
 
     @property
-    def rect(self) -> "fitz.Rect":
-        import fitz
+    def rect(self) -> fitz.Rect:
         return fitz.Rect(self.line_x0, self.line_y0, self.line_x1, self.line_y1)
 
 
@@ -37,8 +37,7 @@ class ParsedBlock:
     lines: List[ParsedLine] = field(default_factory=list)
 
     @property
-    def rect(self) -> "fitz.Rect":
-        import fitz
+    def rect(self) -> fitz.Rect:
         return fitz.Rect(self.block_x0, self.block_y0, self.block_x1, self.block_y1)
 
     @property
@@ -65,10 +64,3 @@ class AlignmentBlock:
     @property
     def block_width(self) -> float:
         return self.block_x1 - self.block_x0
-
-
-@dataclass
-class SignaturePlacement:
-    image_rect: "fitz.Rect"
-    placeholder_rect: "fitz.Rect"
-    alignment: AlignmentBlock

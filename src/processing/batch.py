@@ -1,13 +1,13 @@
 import logging
 import os
 import tempfile
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
 from typing import List, Optional
 
 from PIL import Image
 
-from src.core.transparency import make_transparent
+from src.core.transparency import make_transparent, image_to_png_bytes
 from src.processing.pipeline import process_pdf
 
 log = logging.getLogger(__name__)
@@ -44,10 +44,7 @@ def process_directory(
     with Image.open(signature_path) as img:
         transparent_img = make_transparent(img)
 
-    from src.core.transparency import image_to_png_bytes
     image_bytes = image_to_png_bytes(transparent_img)
-
-    from src.core.models import MIN_LINE_WIDTH
     aspect_ratio = transparent_img.width / transparent_img.height if transparent_img.height else 1.0
 
     cpu_count = os.cpu_count() or 4
@@ -58,7 +55,7 @@ def process_directory(
     )
     log.info("Memproses %d PDF dengan %d worker(s)...", len(pdf_paths), worker_count)
 
-    with ThreadPoolExecutor(max_workers=worker_count) as executor:
+    with ProcessPoolExecutor(max_workers=worker_count) as executor:
         future_map = {}
         for pdf_path in pdf_paths:
             fut = executor.submit(
