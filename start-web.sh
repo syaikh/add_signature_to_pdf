@@ -23,11 +23,19 @@ fi
 
 echo "=== PDF Signer Web ==="
 echo "  URL:      http://localhost:$PORT"
-echo "  Auth:     $(if [ "$AUTH_REQUIRED" = "true" ]; then echo "enabled (set API_KEY)"; else echo "disabled"; fi)"
+
+if [ -n "$API_KEY" ]; then
+    echo "  Auth:     enabled"
+elif [ "$AUTH_REQUIRED" = "true" ]; then
+    echo "  Auth:     enabled"
+else
+    echo "  Auth:     disabled"
+    echo "  Hint:     export API_KEY=\"\$(openssl rand -base64 32)\""
+    echo "            then re-run this script"
+fi
 echo ""
 echo "Starting server..."
 
 exec "$PYTHON_EXE" -m uvicorn web.app:app \
     --host "$HOST" \
-    --port "$PORT" \
-    --reload
+    --port "$PORT"

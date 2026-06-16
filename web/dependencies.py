@@ -4,8 +4,8 @@ from fastapi import Header, HTTPException
 
 from web.security import check_api_key
 
-AUTH_REQUIRED = os.environ.get("AUTH_REQUIRED", "false").lower() == "true"
 API_KEY = os.environ.get("API_KEY", "")
+AUTH_REQUIRED = os.environ.get("AUTH_REQUIRED", "false").lower() == "true" or bool(API_KEY)
 
 
 async def verify_api_key(x_api_key: str = Header(None)) -> bool:

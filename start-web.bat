@@ -27,12 +27,16 @@ if %ERRORLEVEL% neq 0 (
 echo === PDF Signer Web ===
 echo   URL:      http://localhost:%PORT%
 
-if "%AUTH_REQUIRED%"=="true" (
-    echo   Auth:     enabled (set API_KEY)
-) else (
-    echo   Auth:     disabled
-)
+if not "%API_KEY%"=="" goto auth_on
+if "%AUTH_REQUIRED%"=="true" goto auth_on
+echo   Auth:     disabled
+echo   Hint:     set API_KEY=your-secret-key
+echo             then re-run this script
+goto auth_end
+:auth_on
+echo   Auth:     enabled
+:auth_end
 echo.
 echo Starting server...
 
-"%PYTHON_EXE%" -m uvicorn web.app:app --host %HOST% --port %PORT% --reload
+"%PYTHON_EXE%" -m uvicorn web.app:app --host %HOST% --port %PORT%

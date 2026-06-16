@@ -21,12 +21,19 @@ if ($LASTEXITCODE -ne 0) {
     exit 1
 }
 
-$AuthStatus = if ($env:AUTH_REQUIRED -eq "true") { "enabled (set API_KEY)" } else { "disabled" }
-
 Write-Host "=== PDF Signer Web ==="
 Write-Host "  URL:      http://localhost:$Port"
-Write-Host "  Auth:     $AuthStatus"
+
+if ($env:API_KEY) {
+    Write-Host "  Auth:     enabled"
+} elseif ($env:AUTH_REQUIRED -eq "true") {
+    Write-Host "  Auth:     enabled"
+} else {
+    Write-Host "  Auth:     disabled"
+    Write-Host "  Hint:     Set `$env:API_KEY = 'your-secret-key'"
+    Write-Host "            then re-run this script"
+}
 Write-Host ""
 Write-Host "Starting server..."
 
-& $PythonExe -m uvicorn web.app:app --host $Host --port $Port --reload
+& $PythonExe -m uvicorn web.app:app --host $Host --port $Port
