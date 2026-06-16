@@ -31,17 +31,20 @@
 </script>
 
 <div class="upload-form">
-  <div class="mode-toggle">
-    <button
-      class="toggle-btn"
-      class:active={mode === 'single'}
-      onclick={() => mode = 'single'}
-    >Single File</button>
-    <button
-      class="toggle-btn"
-      class:active={mode === 'bulk'}
-      onclick={() => mode = 'bulk'}
-    >Bulk Sign</button>
+  <div class="mode-selector">
+    <span class="mode-label">Mode:</span>
+    <div class="mode-tabs">
+      <button
+        class="mode-tab"
+        class:active={mode === 'single'}
+        onclick={() => mode = 'single'}
+      >Single File</button>
+      <button
+        class="mode-tab"
+        class:active={mode === 'bulk'}
+        onclick={() => mode = 'bulk'}
+      >Bulk Sign</button>
+    </div>
   </div>
 
   <div class="field">
@@ -105,24 +108,42 @@
     max-width: 520px;
     margin: 0 auto;
   }
-  .mode-toggle {
+  .mode-selector {
     display: flex;
-    gap: 0.5rem;
+    align-items: center;
+    gap: 0.75rem;
     margin-bottom: 1.5rem;
+    padding-bottom: 0.75rem;
+    border-bottom: 1px solid #e2e8f0;
   }
-  .toggle-btn {
-    flex: 1;
-    padding: 0.5rem 1rem;
-    border: 2px solid #e2e8f0;
-    background: white;
-    border-radius: 6px;
-    cursor: pointer;
+  .mode-label {
+    font-size: 0.85rem;
+    font-weight: 600;
+    color: #64748b;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+  }
+  .mode-tabs {
+    display: flex;
+    gap: 0;
+  }
+  .mode-tab {
+    padding: 0.35rem 1rem;
+    border: none;
+    border-bottom: 2px solid transparent;
+    background: none;
+    font-size: 0.9rem;
     font-weight: 500;
+    color: #94a3b8;
+    transition: color 0.15s, border-color 0.15s;
   }
-  .toggle-btn.active {
-    border-color: #3b82f6;
-    background: #eff6ff;
+  .mode-tab:hover {
+    color: #64748b;
+    cursor: pointer;
+  }
+  .mode-tab.active {
     color: #2563eb;
+    border-bottom-color: #2563eb;
   }
   .field {
     margin-bottom: 1.25rem;
