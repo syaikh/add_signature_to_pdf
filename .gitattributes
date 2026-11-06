@@ -1,0 +1,32 @@
+# Line endings matter: Windows containers execute these files verbatim.
+# A CRLF checkout breaks `podman build` ("\r: command not found") and
+# every *.sh script inside the image or on a Linux/macOS host.
+*.sh        text eol=lf
+*.bash      text eol=lf
+Containerfile text eol=lf
+Dockerfile  text eol=lf
+Caddyfile   text eol=lf
+*.yml       text eol=lf
+*.yaml      text eol=lf
+*.py        text eol=lf
+*.js        text eol=lf
+*.svelte    text eol=lf
+*.json      text eol=lf
+*.md        text eol=lf
+*.toml      text eol=lf
+*.ini       text eol=lf
+*.cfg       text eol=lf
+
+# Windows-native scripts want CRLF (Windows PowerShell 5.1 + cmd.exe).
+*.bat       text eol=crlf
+*.cmd       text eol=crlf
+*.ps1       text eol=crlf
+
+# Binary assets
+*.png       binary
+*.jpg       binary
+*.jpeg      binary
+*.gif       binary
+*.pdf       binary
+*.zip       binary
+*.tar       binary

@@ -68,7 +68,14 @@ async def login(payload: LoginRequest, request: Request, response: Response):
 
     login_throttle.reset(ip)
     ttl = session_ttl_seconds()
-    set_session_cookie(response, payload.username, ttl)
+    # Skema nyata dari permintaan: uvicorn --proxy-headers sudah mengisi
+    # scope["scheme"] dari X-Forwarded-Proto saat ada proxy tepercaya.
+    set_session_cookie(
+        response,
+        payload.username,
+        ttl,
+        secure=request.url.scheme == "https",
+    )
     log.info("Login berhasil dari %s", ip)
     return {"ok": True, "mode": "password", "expires_in": ttl}
 

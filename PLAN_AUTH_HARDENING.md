@@ -41,7 +41,10 @@ the machine, LAN traffic isn't sniffable, shared-browser residue is minimized.
 - Env: `SESSION_SECRET`, `LOGIN_USERNAME`, `LOGIN_PASSWORD`, `SESSION_TTL_HOURS` (default 4).
 - Missing `SESSION_SECRET` while login enabled → loud warning + ephemeral secret (sessions die on restart); never a hardcoded default.
 - Cookie `pdfsign_session`: `HttpOnly`, `SameSite=Lax`, `Path=/`,
-  `Secure` when `APP_ENV=production`.
+  `Secure` when the request arrives over HTTPS (derived from the actual
+  scheme — behind Caddy it comes from `X-Forwarded-Proto` via
+  `--proxy-headers`, so a plain-HTTP deployment doesn't silently break login
+  by getting a `Secure` cookie it can't send back).
 - Lockout: in-memory per-IP failure counter, 10 failures → 15 min, pruned periodically.
 
 ### `web/routers/auth.py` (new)

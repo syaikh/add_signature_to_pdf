@@ -157,7 +157,8 @@ add_signature_to_pdf/
 | GET | `/api/bulk/tasks/{id}/download/{file}` | Download single signed PDF |
 
 **Auth:** the browser signs in with `LOGIN_USERNAME`/`LOGIN_PASSWORD` and receives
-a signed `HttpOnly` cookie (`SameSite=Lax`, `Secure` when `APP_ENV=production`).
+a signed `HttpOnly` cookie (`SameSite=Lax`; `Secure` is set automatically when
+the request arrives over HTTPS, including behind Caddy via `--proxy-headers`).
 Every `/api/*` endpoint except `health`, `config`, `login`, `logout`, `session`
 requires it and returns `401` otherwise.
 
@@ -178,7 +179,7 @@ security assessment behind these controls.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `APP_ENV` | `development` | `production` disables `/docs`, marks cookies `Secure` |
+| `APP_ENV` | `development` | `production` disables `/docs` + `/openapi.json` (cookie `Secure` follows the request scheme, not this) |
 | `LOGIN_USERNAME` | — | Login username; **set both to enable login** |
 | `LOGIN_PASSWORD` | — | Login password (`secrets.token_urlsafe(32)`) |
 | `SESSION_SECRET` | random | Cookie signing key (`secrets.token_hex(32)`); set it or sessions die on restart |

@@ -115,7 +115,14 @@ def verify_session(token: str | None) -> dict | None:
     return payload
 
 
-def set_session_cookie(response, username: str, ttl: int | None = None) -> str:
+def set_session_cookie(response, username: str, ttl: int | None = None, secure: bool | None = None) -> str:
+    """Tulis kuki sesi.
+
+    ``secure`` dihitung dari skema permintaan sungguhan (http/https, sudah
+    memperhitungkan ``--proxy-headers``), bukan dari ``APP_ENV`` — menebak
+    salah membuat login gagal diam-diam (browser menolak kuki ``Secure``
+    yang datang lewat http, atau melewatkan flag di deployment tanpa TLS).
+    """
     token = sign_session({"sub": username}, ttl)
     response.set_cookie(
         key=COOKIE_NAME,
@@ -124,7 +131,7 @@ def set_session_cookie(response, username: str, ttl: int | None = None) -> str:
         path="/",
         httponly=True,
         samesite="lax",
-        secure=is_secure_cookie(),
+        secure=is_secure_cookie() if secure is None else secure,
     )
     return token
 

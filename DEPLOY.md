@@ -1,6 +1,6 @@
 # Deployment Guide — PDF Signer
 
-This guide covers **three deployment methods**:
+This guide covers **four deployment methods**:
 
 1. **[Web — Podman save/load (recommended)](#1-web--podman-saveload-recommended)**  
    Build the container on your laptop, copy it as a file to the VPS. No git, no npm, no Python venv on the server needed.
@@ -10,6 +10,9 @@ This guide covers **three deployment methods**:
 
 3. **[CLI — Bare Metal (any machine)](#3-cli--bare-metal-any-machine)**  
    Just the command-line signing tool, no web server.
+
+4. **[Web — Windows 11 (Podman Desktop)](#4-web--windows-11-podman-desktop)**  
+   Same container image, run on a Windows 11 office PC.
 
 ---
 
@@ -237,8 +240,16 @@ BIND=0.0.0.0 ./deploy/run-container.sh 8000
 
 ```bash
 cd /opt/pdf-signer
-podman-compose --env-file .env up -d --profile production
+podman compose -f deploy/podman-compose.yml --env-file .env --profile production up -d
 ```
+
+> Use `podman compose` (bundled with Podman 5+/Podman Desktop). The older
+> Python `podman-compose` accepts the same flags.
+>
+> The `-f deploy/podman-compose.yml` flag is required — without it compose
+> finds no file. `--env-file .env` is resolved against your **current working
+> directory**, so run this from the project root (compose otherwise looks for
+> `.env` next to the compose file, in `deploy/`).
 
 This starts both the app and Caddy. Caddy listens on ports 80/443 and automatically provisions a Let's Encrypt TLS certificate for your domain.
 
@@ -510,6 +521,198 @@ Add this line:
 
 ---
 
+## 4. Web — Windows 11 (Podman Desktop)
+
+Runs the same container image on a Windows 11 PC. This section assumes the app
+is used **from that PC itself** (a shared office workstation); [Step 7](#step-7--if-colleagues-access-it-from-their-own-desks)
+covers serving the LAN.
+
+Windows-specific notes up front:
+
+| Linux advice elsewhere in this doc | On Windows 11 |
+|---|---|
+| `chmod 600 .env` | **No-op** — NTFS has no file modes. Use `icacls` (Step 3) |
+| SELinux `:Z` volume relabel | Not applicable — WSL2 does not enforce SELinux |
+| `deploy/run-container.sh`, `build.sh` | Bash. Use the `podman` / `podman build` commands below |
+| `--host 127.0.0.1` systemd unit | No systemd. Use `restart: unless-stopped` + auto-start (Step 6) |
+
+### Step 1 — Install Podman Desktop
+
+```powershell
+winget install RedHat.PodmanDesktop
+```
+
+Podman Desktop bundles `podman.exe`, the Podman machine (a WSL2 distro) and a
+Compose provider — no separate Docker or WSL setup needed. Then:
+
+```powershell
+podman machine init    # once
+podman machine start
+podman compose version # confirms a compose provider is available
+```
+
+### Step 2 — Clone and build
+
+```powershell
+git clone <your-repo> add_signature_to_pdf
+cd add_signature_to_pdf
+podman build --format=docker -f deploy\Containerfile -t pdf-signer .
+```
+
+`--format=docker` is required for the `HEALTHCHECK` instruction.
+
+> **Line endings:** `.gitattributes` (in this repo) forces the `Containerfile`
+> and all `*.sh` to LF even when `core.autocrlf=true`. If you see
+> `'\r': command not found` during the build, your clone predates that file —
+> re-clone, or run `git add --renormalize .` after pulling it.
+
+`.dockerignore` excludes `.env`, `input/`, `output/` and images, so no secrets
+or documents end up inside the image.
+
+### Step 3 — Create `.env` and lock it down
+
+```powershell
+Copy-Item deploy\.env.example .env
+notepad .env
+```
+
+Fill in at least:
+
+```ini
+APP_ENV=production
+LOGIN_USERNAME=admin
+LOGIN_PASSWORD=<generate below>
+SESSION_SECRET=<generate below>
+SESSION_TTL_HOURS=4
+```
+
+Generate strong secrets with .NET's CSPRNG (no Python needed on Windows):
+
+```powershell
+# LOGIN_PASSWORD (32 random bytes, base64)
+$b = [byte[]]::new(32)
+$rng = [Security.Cryptography.RandomNumberGenerator]::Create()
+$rng.GetBytes($b)
+[Convert]::ToBase64String($b)
+
+# SESSION_SECRET (32 random bytes, hex)
+$b = [byte[]]::new(32)
+$rng = [Security.Cryptography.RandomNumberGenerator]::Create()
+$rng.GetBytes($b)
+(-join ($b | ForEach-Object { $_.ToString('x2') }))
+```
+
+Then restrict the file to your account — **this replaces `chmod 600`**, which
+does nothing on NTFS. Without it, every local account on the PC can read your
+password:
+
+```powershell
+icacls .env /inheritance:r /grant:r "${env:USERNAME}:R"
+icacls .env        # verify: only your username should be listed
+```
+
+If the container then fails to read it (`permission denied`), grant your user
+Full control instead: `icacls .env /inheritance:r /grant:r "${env:USERNAME}:F"`.
+Keep `.env` out of cloud-synced folders (OneDrive/Dropbox).
+
+### Step 4 — Start (loopback only — correct for a walk-up workstation)
+
+```powershell
+podman compose -f deploy\podman-compose.yml --env-file .env up -d
+```
+
+- `-f deploy\podman-compose.yml` is required — without it compose finds no file.
+- `--env-file .env` is resolved against your **current directory**, so run this
+  from the project root (compose otherwise looks for `.env` inside `deploy/`).
+- The compose file publishes `127.0.0.1:8000:8000`, so only this PC can reach
+  the app — no firewall rule, no LAN exposure.
+
+Verify:
+
+```powershell
+podman ps
+Invoke-WebRequest http://localhost:8000/api/health
+```
+
+> **Use `localhost`, not `127.0.0.1`.** Podman's Windows port forwarder binds
+> the IPv6 loopback in some versions, so `http://127.0.0.1:8000` can refuse
+> connections while `http://localhost:8000` works. Check what it actually bound:
+> ```powershell
+> netstat -ano | findstr :8000
+> ```
+> You want `127.0.0.1:8000` or `[::1]:8000`. **If you see `0.0.0.0:8000` or
+> `[::]:8000`, the port is reachable from the LAN** — see Step 5.
+
+### Step 5 — Prove it is not reachable from the LAN
+
+From a colleague's machine:
+
+```powershell
+Test-NetConnection <this-pc-ip> -Port 8000     # TcpTestSucceeded must be False
+```
+
+And on this PC:
+
+- If Windows Firewall asks to allow **podman** on networks, untick *Public*;
+  for loopback-only you need **no** inbound rule at all.
+- Re-run the `netstat` check above after any change.
+
+### Step 6 — Auto-start at login
+
+```powershell
+shell:startup
+```
+
+Add a shortcut to `podman machine start` in that folder (Podman Desktop also
+has a "start on login" setting). The compose file already sets
+`restart: unless-stopped`, so the container comes back with the machine.
+Confirm after a reboot: `podman ps` shows the container `Up`.
+
+### Step 7 — If colleagues access it from their own desks
+
+Loopback means nobody else can reach it. Serving the LAN **without TLS sends
+your login password across the office network in clear text**, and ARP spoofing
+on a shared segment is a realistic attack — so pick one of these:
+
+**Option A — Caddy with an internal CA (no public domain needed)**
+
+```powershell
+# in .env keep APP_ENV=production, set DOMAIN=sign.office.lan
+podman compose -f deploy\podman-compose.yml --env-file .env --profile production up -d
+```
+
+1. Add `tls internal` to the site block in `deploy\Caddyfile` — Caddy issues a
+   certificate from its own local CA instead of Let's Encrypt.
+2. Point the name at this PC on every machine that needs access:
+   `C:\Windows\System32\drivers\etc\hosts` → `192.168.1.50 sign.office.lan`
+   (or add the record to office DNS).
+3. Each browser must trust Caddy's local CA (Caddy prints its path in the
+   logs) or accept the one-time warning.
+4. Windows Firewall: allow **inbound TCP 443**, *Private* profile only.
+
+**Option B — Tailscale (simplest, no DNS or CA work)**
+
+Install Tailscale on this PC and on each user's device. Everyone reaches the
+app at `http://<this-pc>.<tailnet>.ts.net`, and traffic is encrypted end-to-end
+inside the WireGuard tunnel even over plain HTTP. It makes **outbound**
+connections only, so no inbound firewall port is opened. `tailscale cert` can
+issue a real trusted certificate if you want a green lock too.
+
+### Shared Windows workstation hygiene
+
+- **One Windows account per colleague, Standard (not Administrator).** A single
+  shared Windows account shares the browser profile, saved files and session
+  cookies — the app login then adds little at the physical layer.
+- **Win+L** whenever the PC is left unattended. `SESSION_TTL_HOURS=4` is the
+  backstop if someone forgets to log out of the app.
+- Signed PDFs land in that user's `Downloads` — clear it, or point the browser's
+  download folder somewhere that gets cleaned.
+- Keep Windows Update current and rebuild the image periodically: MuPDF parses
+  attacker-controllable PDFs, so the container is the blast radius.
+- Back up `.env` — it is the only copy of your credentials (see Backup).
+
+---
+
 ## Security Checklist
 
 Before exposing the web app — to the internet **or to an office LAN** — verify each:
@@ -589,7 +792,7 @@ sudo ufw status
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `APP_ENV` | `development` | `production` hides `/docs` + `/openapi.json`, marks cookies `Secure` |
+| `APP_ENV` | `development` | `production` hides `/docs` + `/openapi.json` (cookie `Secure` follows the request scheme, not this) |
 | `LOGIN_USERNAME` | — | Login username; set **both** login vars to require login |
 | `LOGIN_PASSWORD` | — | Login password — `secrets.token_urlsafe(32)` |
 | `SESSION_SECRET` | random | Cookie signing key — `secrets.token_hex(32)`; keep stable across restarts |

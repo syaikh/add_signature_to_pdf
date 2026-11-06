@@ -318,6 +318,25 @@ class TestProductionHardening(_WebEnvTestCase):
         self.assertEqual(res.headers.get("x-frame-options"), "DENY")
         self.assertIn("frame-ancestors 'none'", res.headers.get("content-security-policy", ""))
 
+    def test_cookie_secure_flag_follows_scheme_not_app_env(self):
+        """APP_ENV=production + http tetap mengirim kuki tanpa Secure
+        (login gagal diam-diam kalau browser menolak kuki Secure di http);
+        lewat https baru diberi flag Secure."""
+        from fastapi.testclient import TestClient
+
+        payload = {"username": "alice", "password": "s3cret"}
+
+        http_res = self.client.post("/api/login", json=payload)
+        self.assertEqual(http_res.status_code, 200)
+        http_cookie = ";".join(http_res.headers.get_list("set-cookie")).lower()
+        self.assertNotIn("secure", http_cookie)
+
+        https_client = TestClient(self.app, base_url="https://testserver")
+        https_res = https_client.post("/api/login", json=payload)
+        self.assertEqual(https_res.status_code, 200)
+        https_cookie = ";".join(https_res.headers.get_list("set-cookie")).lower()
+        self.assertIn("secure", https_cookie)
+
 
 class TestLegacyApiKeyAuth(_WebEnvTestCase):
     ENV = {
@@ -480,6 +499,23 @@ class TestAuthUnitFunctions(unittest.TestCase):
         self.assertTrue(credentials_match("alice", "s3cret"))
         self.assertFalse(credentials_match("alice", "wrong"))
         self.assertFalse(credentials_match("mallory", "s3cret"))
+
+    def test_cookie_secure_flag_follows_request_scheme(self):
+        from starlette.responses import Response
+
+        from web.auth import set_session_cookie
+
+        over_http = Response()
+        set_session_cookie(over_http, "alice", secure=False)
+        cookie = over_http.headers["set-cookie"].lower()
+        self.assertNotIn("secure", cookie)
+        self.assertIn("httponly", cookie)
+
+        over_https = Response()
+        set_session_cookie(over_https, "alice", secure=True)
+        cookie = over_https.headers["set-cookie"].lower()
+        self.assertIn("secure", cookie)
+        self.assertIn("httponly", cookie)
 
     def test_login_throttle_locks_only_offending_key(self):
         from web.auth import LoginThrottle
