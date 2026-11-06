@@ -14,6 +14,11 @@ from PIL import Image
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+# Setelah sys.path, sebelum import web.security (yang menjalankan autoload
+# web/__init__.py): kredensial asli di .env developer tidak boleh bocor
+# ke lingkungan test.
+os.environ["PDF_SIGNER_NO_DOTENV"] = "1"
+
 # Mock fitz before any module imports it (for CLI test)
 sys.modules.setdefault("fitz", MagicMock())
 
@@ -561,6 +566,75 @@ class TestTaskStoreHardening(unittest.TestCase):
         store.remove(task.task_id)
         self.assertIsNone(store.get(task.task_id))
         self.assertFalse(os.path.isdir(temp_dir))
+
+
+class TestDotenvLoader(unittest.TestCase):
+    """web/__init__.py memuat .env agar start telanjang di Windows/Linux
+    tidak diam-diam berjalan tanpa kredensial."""
+
+    @staticmethod
+    def _write(tmp: str, content: str) -> Path:
+        p = Path(tmp) / ".env"
+        p.write_text(content, encoding="utf-8")
+        return p
+
+    def test_read_dotenv_parses_comments_and_quotes(self):
+        from web import read_dotenv
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = self._write(
+                tmp,
+                "# baris komentar\n"
+                "\n"
+                "APP_ENV=production   # komentar inline\n"
+                "LOGIN_USERNAME=admin\n"
+                'LOGIN_PASSWORD="with space"\n'
+                "SESSION_SECRET='abc123'\n"
+                "BARE=value with spaces\n"
+                "TANPA_TANDA_SAMA\n"
+                'PASSWORD_WITH_HASH="p#1"\n',
+            )
+            d = read_dotenv(p)
+        self.assertEqual(d["APP_ENV"], "production")
+        self.assertEqual(d["LOGIN_USERNAME"], "admin")
+        self.assertEqual(d["LOGIN_PASSWORD"], "with space")
+        self.assertEqual(d["SESSION_SECRET"], "abc123")
+        self.assertEqual(d["BARE"], "value with spaces")
+        self.assertEqual(d["PASSWORD_WITH_HASH"], "p#1")
+        self.assertNotIn("TANPA_TANDA_SAMA", d)
+
+    def test_read_dotenv_missing_file_returns_empty(self):
+        from web import read_dotenv
+
+        self.assertEqual(read_dotenv("/nonexistent/nope.env"), {})
+
+    def test_apply_dotenv_fills_missing_but_never_overrides(self):
+        from web import apply_dotenv
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = self._write(tmp, "LOGIN_USERNAME=fileuser\nLOGIN_PASSWORD=filepass\n")
+            with mock.patch.dict(os.environ, {"LOGIN_USERNAME": "shelluser"}, clear=False):
+                os.environ.pop("LOGIN_PASSWORD", None)
+                applied = apply_dotenv(p)
+                self.assertEqual(os.environ["LOGIN_USERNAME"], "shelluser")
+                self.assertEqual(os.environ["LOGIN_PASSWORD"], "filepass")
+                self.assertEqual(applied, {"LOGIN_PASSWORD": "filepass"})
+                os.environ.pop("LOGIN_PASSWORD", None)
+
+    def test_apply_dotenv_override_replaces_existing(self):
+        from web import apply_dotenv
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = self._write(tmp, "LOGIN_USERNAME=fileuser\n")
+            with mock.patch.dict(os.environ, {"LOGIN_USERNAME": "shelluser"}, clear=False):
+                apply_dotenv(p, override=True)
+                self.assertEqual(os.environ["LOGIN_USERNAME"], "fileuser")
+
+    def test_autoload_is_disabled_in_tests(self):
+        # PDF_SIGNER_NO_DOTENV=1 di-set di awal test_main.py sebelum import
+        # web pertama; jika autoload tetap jalan, kredensial asli dari .env
+        # developer akan bocor dan TestLegacyApiKeyAuth akan gagal.
+        self.assertTrue(os.environ.get("PDF_SIGNER_NO_DOTENV"))
 
 
 if __name__ == "__main__":

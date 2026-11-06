@@ -1,6 +1,6 @@
 # Deployment Guide — PDF Signer
 
-This guide covers **four deployment methods**:
+This guide covers **five deployment methods**:
 
 1. **[Web — Podman save/load (recommended)](#1-web--podman-saveload-recommended)**  
    Build the container on your laptop, copy it as a file to the VPS. No git, no npm, no Python venv on the server needed.
@@ -13,6 +13,9 @@ This guide covers **four deployment methods**:
 
 4. **[Web — Windows 11 (Podman Desktop)](#4-web--windows-11-podman-desktop)**  
    Same container image, run on a Windows 11 office PC.
+
+5. **[Web — Windows 11 (bare metal)](#5-web--windows-11-bare-metal-no-containers)**  
+   No containers: Python + Node.js directly on Windows.
 
 ---
 
@@ -710,6 +713,161 @@ issue a real trusted certificate if you want a green lock too.
 - Keep Windows Update current and rebuild the image periodically: MuPDF parses
   attacker-controllable PDFs, so the container is the blast radius.
 - Back up `.env` — it is the only copy of your credentials (see Backup).
+
+---
+
+## 5. Web — Windows 11 (Bare Metal, No Containers)
+
+Runs the app directly on Windows with Python + Node.js — no Podman, no WSL2.
+
+**Container or bare metal?** The container version (§4) keeps MuPDF inside a
+throwaway VM: a malicious PDF can at most compromise the container. Bare metal
+runs MuPDF **with your Windows user's privileges** — a parser bug means code
+execution on the real desktop. Prefer §4 when PDFs come from other people;
+bare metal is acceptable for a locked-down PC that only signs your own
+documents. Everything else (login, rate limiting, lockout, resource caps) is
+identical — it is the same code.
+
+### Step 1 — Install Python and Node.js
+
+```powershell
+winget install Python.Python.3.12
+winget install OpenJS.NodeJS.LTS
+```
+
+Open a **new** terminal afterwards so `py` and `npm` are on `PATH`.
+
+### Step 2 — Clone, venv, install dependencies
+
+```powershell
+git clone <your-repo> add_signature_to_pdf
+cd add_signature_to_pdf
+py -3 -m venv .venv
+.venv\Scripts\python -m pip install -r requirements-web.txt
+```
+
+### Step 3 — Build the frontend
+
+```powershell
+cd frontend
+npm install
+npm run build      # creates ..\web\static\
+cd ..
+```
+
+Re-run this whenever the frontend changes; the backend serves `web/static`
+as-is.
+
+### Step 4 — Create `.env` and lock it down
+
+Exactly as in [§4 Step 3](#step-3--create-env-and-lock-it-down): copy
+`deploy\.env.example` to `.env`, set `APP_ENV=production`,
+`LOGIN_USERNAME`, `LOGIN_PASSWORD`, `SESSION_SECRET` (generate them with the
+PowerShell CSPRNG snippets there), then:
+
+```powershell
+icacls .env /inheritance:r /grant:r "${env:USERNAME}:R"
+```
+
+The app **reads `.env` from the project root automatically at startup**
+(existing environment variables win over the file), so this works for every
+start method below — including a bare `uvicorn` typed by hand. If
+`LOGIN_PASSWORD` is missing, the startup banner prints
+`Auth: DISABLED` — treat that as a configuration error, not a shrug.
+
+### Step 5 — Start
+
+```powershell
+.\start-web.ps1
+```
+
+Binds `127.0.0.1:8000` (loopback only) and prints the *effective* auth status
+read from the loaded configuration. If script execution is blocked:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\start-web.ps1
+```
+
+`start-web.bat 8000` works too. Manual equivalent:
+
+```powershell
+.venv\Scripts\python -m uvicorn web.app:app --host 127.0.0.1 --port 8000 --proxy-headers
+```
+
+Verify, same caveats as §4 — use `localhost`:
+
+```powershell
+Invoke-WebRequest http://localhost:8000/api/health
+netstat -ano | findstr :8000      # must NOT show 0.0.0.0:8000 or [::]:8000
+```
+
+From a colleague's machine: `Test-NetConnection <this-pc-ip> -Port 8000`
+must fail. No Windows Firewall rule is needed for loopback — and **don't add
+one** unless you intentionally expose the LAN.
+
+### Step 6 — Auto-start at logon
+
+```powershell
+schtasks /create /tn "PDF Signer Web" /sc onlogon /rl limited ^
+  /tr "powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"%USERPROFILE%\add_signature_to_pdf\start-web.ps1\""
+```
+
+- Runs only when the office user logs on — right for a walk-up workstation,
+  and limited rights (not elevated).
+- `start-web.ps1` finds its own directory, so the working folder doesn't
+  matter.
+- Check / remove: `schtasks /run /tn "PDF Signer Web"` ·
+  `schtasks /delete /tn "PDF Signer Web"`.
+
+### Step 7 — Serving other desks
+
+Loopback means nobody else can reach it. Same two options as
+[§4 Step 7](#step-7--if-colleagues-access-it-from-their-own-desks) — Caddy or
+Tailscale.
+
+**Caddy on Windows** (single binary, no install):
+[download](https://caddyserver.com/download) `caddy_windows_amd64.exe`, then
+make a `Caddyfile` from `deploy\Caddyfile` with two changes — it is written
+for compose, not for this machine:
+
+1. `reverse_proxy app:8000` → `reverse_proxy 127.0.0.1:8000` (there is no
+   Docker DNS here).
+2. Delete or re-path the `log { output file /data/access.log ... }` block
+   (`/data` is a container volume path).
+
+Add `tls internal` for a local-CA certificate (or point `DOMAIN` at a real
+name), put the hosts-file/DNS record in place as in §4, then:
+
+```powershell
+.\caddy.exe run --config Caddyfile
+```
+
+Firewall — allow only the proxy, and only on the private profile:
+
+```powershell
+New-NetFirewallRule -DisplayName "PDF Signer (Caddy)" -Direction Inbound `
+  -Protocol TCP -LocalPort 443 -Profile Private -Action Allow
+```
+
+Never expose the bare uvicorn port (`8000`) to the LAN: it speaks plain HTTP,
+so the login password would cross the network in clear text.
+
+### Bare-metal security notes
+
+- **Run under a Standard account, not Administrator.** Combined with no
+  container sandbox, this is the main blast-radius limit if a PDF exploits
+  MuPDF.
+- Keep Windows Update and Microsoft Defender current; the image-rebuild
+  advice in §4 becomes "patch the OS" here, since MuPDF parses
+  attacker-controllable files on the real desktop.
+- `.env` holds the login password — keep the `icacls` restriction, and store
+  the repo outside OneDrive/Dropbox-synced folders (secrets and `web/static`
+  build output would be uploaded).
+- Rebuild the frontend after pulling updates (Step 3), restart via
+  `schtasks /run`, and verify `Auth:` in the banner.
+- All the shared-workstation hygiene from §4 (Win+L, per-user Windows
+  accounts, `SESSION_TTL_HOURS` backstop, clearing `Downloads`) applies
+  unchanged.
 
 ---
 

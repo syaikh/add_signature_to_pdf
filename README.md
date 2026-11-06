@@ -177,6 +177,10 @@ security assessment behind these controls.
 
 ### Environment Variables
 
+The server loads a `.env` file from the project root at startup (values
+already present in the environment win over the file) — so bare-metal runs
+work the same way as container runs. See `deploy/.env.example`.
+
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `APP_ENV` | `development` | `production` disables `/docs` + `/openapi.json` (cookie `Secure` follows the request scheme, not this) |
