@@ -10,7 +10,9 @@ Group=1000
 WorkingDirectory=/opt/pdf-signer
 
 # Activate venv and run uvicorn
-ExecStart=/opt/pdf-signer/.venv/bin/uvicorn web.app:app --host 127.0.0.1 --port 8000
+# --proxy-headers: nginx/Caddy berjalan di host yang sama (127.0.0.1),
+# jadi X-Forwarded-For hanya dipercaya dari loopback.
+ExecStart=/opt/pdf-signer/.venv/bin/uvicorn web.app:app --host 127.0.0.1 --port 8000 --proxy-headers
 Restart=on-failure
 RestartSec=5
 

@@ -4,10 +4,29 @@ services:
     build:
       context: ..
       dockerfile: deploy/Containerfile
+    # Port hanya di loopback host: klien LAN HARUS lewat Caddy (TLS + header).
+    # Akses langsung ke port ini dari jaringan akan diblokir.
     ports:
-      - "${PORT:-8000}:8000"
+      - "127.0.0.1:${PORT:-8000}:8000"
+    # --proxy-headers: baca IP asli dari X-Forwarded-For milik Caddy.
+    # Port sudah dibatasi ke loopback, jadi hanya Caddy & proses host yang bisa
+    # menjangkau aplikasi (lihat catatan keamanan di DEPLOY.md).
+    command:
+      - uvicorn
+      - web.app:app
+      - --host
+      - "0.0.0.0"
+      - --port
+      - "8000"
+      - --proxy-headers
+      - --forwarded-allow-ips=*
     environment:
       - APP_ENV=${APP_ENV:-development}
+      - LOGIN_USERNAME=${LOGIN_USERNAME:-}
+      - LOGIN_PASSWORD=${LOGIN_PASSWORD:-}
+      - SESSION_SECRET=${SESSION_SECRET:-}
+      - SESSION_TTL_HOURS=${SESSION_TTL_HOURS:-4}
+      - MAX_CONCURRENT_JOBS=${MAX_CONCURRENT_JOBS:-4}
       - AUTH_REQUIRED=${AUTH_REQUIRED:-false}
       - API_KEY=${API_KEY:-}
       - MAX_UPLOAD_SIZE_MB=${MAX_UPLOAD_SIZE_MB:-50}
@@ -26,7 +45,9 @@ services:
       - "80:80"
       - "443:443"
     volumes:
-      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      # :Z wajib di distro SELinux (Fedora/RHEL): tanpa relabel, caddy di dalam
+      # kontainer tidak boleh membaca Caddyfile di home directory.
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro,Z
       - caddy_data:/data
     environment:
       - DOMAIN=${DOMAIN:-localhost}

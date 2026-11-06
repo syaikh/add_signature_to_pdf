@@ -6,77 +6,15 @@
     header {
         X-Content-Type-Options "nosniff"
         X-Frame-Options "DENY"
-        X-XSS-Protection "1; mode=block"
         Referrer-Policy "no-referrer"
         Permissions-Policy "camera=(), microphone=(), geolocation=()"
         Strict-Transport-Security "max-age=63072000; includeSubDomains; preload"
-        Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'"
+        Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
     }
 
-    rate_limit {
-        zone sign {
-            key {remote_host}
-            events 10
-            window 1m
-        }
-        zone bulk {
-            key {remote_host}
-            events 3
-            window 1m
-        }
-        zone preview {
-            key {remote_host}
-            events 20
-            window 1m
-        }
-        zone status {
-            key {remote_host}
-            events 60
-            window 1m
-        }
-        zone download {
-            key {remote_host}
-            events 30
-            window 1m
-        }
-    }
-
-    @sign_path {
-        path /api/sign*
-    }
-    @bulk_path {
-        path /api/bulk/sign*
-    }
-    @preview_path {
-        path /api/preview/*
-    }
-    @status_path {
-        path /api/bulk/tasks/*/status*
-    }
-    @download_path {
-        path /api/bulk/tasks/*/download*
-    }
-
-    handle @sign_path {
-        rate_limit zone sign
-        reverse_proxy app:8000
-    }
-    handle @bulk_path {
-        rate_limit zone bulk
-        reverse_proxy app:8000
-    }
-    handle @preview_path {
-        rate_limit zone preview
-        reverse_proxy app:8000
-    }
-    handle @status_path {
-        rate_limit zone status
-        reverse_proxy app:8000
-    }
-    handle @download_path {
-        rate_limit zone download
-        reverse_proxy app:8000
-    }
+    # Rate limiting tidak lagi dipasang di sini: modul rate_limit TIDAK termuat
+    # pada image caddy:2 resmi sehingga konfigurasi ini akan gagal divalidasi.
+    # Pembatasan dilakukan di aplikasi (web/ratelimit.py) per IP klien asli.
 
     log {
         output file /data/access.log {

@@ -17,6 +17,8 @@ Sisipkan gambar tanda tangan ke file PDF secara otomatis berdasarkan placeholder
 - Parallel batch processing (ThreadPoolExecutor)
 - **Single PDF signing with preview** (web)
 - **Bulk signing** with progress tracking (web)
+- **Login (username/password) with signed HttpOnly session cookie** (web)
+- Per-IP rate limiting + login lockout
 
 ---
 
@@ -65,7 +67,8 @@ Windows: `run_signature.bat` or `run_signature.ps1`
 ```bash
 # Terminal 1: Backend
 pip install fastapi uvicorn
-uvicorn web.app:app --reload --port 8000
+LOGIN_USERNAME=admin LOGIN_PASSWORD=dev-password \
+SESSION_SECRET=dev-secret uvicorn web.app:app --reload --port 8000
 
 # Terminal 2: Frontend (Svelte 5)
 cd frontend
@@ -74,6 +77,9 @@ npm run dev
 ```
 
 Open `http://localhost:5173` — the Vite dev server proxies `/api` to FastAPI.
+Sign in with the credentials above. Omitting the three variables runs the app
+**without** login (fine for local development only — never for a shared or
+networked machine).
 
 ### Production (Podman)
 
@@ -105,10 +111,13 @@ add_signature_to_pdf/
 │       ├── pipeline.py    # process_pdf(bytes → bytes)
 │       └── batch.py       # Directory-based batch processing (CLI)
 ├── web/                   # FastAPI backend
-│   ├── app.py             # FastAPI app factory
-│   ├── dependencies.py    # Auth (env-toggleable API key)
+│   ├── app.py             # FastAPI app factory + security headers
+│   ├── auth.py            # Signed session cookies, login throttle
+│   ├── ratelimit.py       # Per-IP sliding-window rate limiter
+│   ├── dependencies.py    # require_login (cookie / X-API-Key)
 │   ├── session.py         # In-memory task store
 │   └── routers/
+│       ├── auth.py        # POST /api/login, /api/logout, GET /api/session
 │       ├── sign.py        # POST /api/sign
 │       ├── bulk.py        # POST /api/bulk/sign + status + download
 │       └── preview.py     # POST /api/preview/detect + /confirm
@@ -119,7 +128,7 @@ add_signature_to_pdf/
 │   └── src/
 │       ├── App.svelte
 │       ├── lib/api.js     # API client
-│       └── components/    # UploadForm, PdfPreview, BatchProgress
+│       └── components/    # Login, UploadForm, PdfPreview, BatchProgress
 ├── deploy/
 │   ├── Containerfile      # Multi-stage podman build
 │   ├── podman-compose.yml
@@ -136,6 +145,9 @@ add_signature_to_pdf/
 
 | Method | Path | Description |
 |--------|------|-------------|
+| POST | `/api/login` | Login → sets HttpOnly session cookie |
+| POST | `/api/logout` | Clear session cookie |
+| GET | `/api/session` | Current auth status (public) |
 | POST | `/api/sign` | Sign single PDF (sync) |
 | POST | `/api/preview/detect` | Detect placeholder positions |
 | POST | `/api/preview/confirm` | Sign with confirmed placement |
@@ -144,7 +156,19 @@ add_signature_to_pdf/
 | GET | `/api/bulk/tasks/{id}/download` | Download ZIP of all signed PDFs |
 | GET | `/api/bulk/tasks/{id}/download/{file}` | Download single signed PDF |
 
-Auth: send `X-API-Key` header when `AUTH_REQUIRED=true`.
+**Auth:** the browser signs in with `LOGIN_USERNAME`/`LOGIN_PASSWORD` and receives
+a signed `HttpOnly` cookie (`SameSite=Lax`, `Secure` when `APP_ENV=production`).
+Every `/api/*` endpoint except `health`, `config`, `login`, `logout`, `session`
+requires it and returns `401` otherwise.
+
+Scripts/curl may instead send `X-API-Key` when `API_KEY` is set. The server
+never sends the key to the browser — if login credentials are absent and an API
+key is configured, the login screen asks for it and keeps it in
+`sessionStorage` (cleared when the tab closes).
+
+All endpoints are rate-limited per client IP; login locks that IP for 15
+minutes after 10 failed attempts. See `PLAN_AUTH_HARDENING.md` for the full
+security assessment behind these controls.
 
 ---
 
@@ -154,9 +178,14 @@ Auth: send `X-API-Key` header when `AUTH_REQUIRED=true`.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `APP_ENV` | `development` | Toggles debug mode, CORS |
-| `AUTH_REQUIRED` | `false` | Require API key on all endpoints |
-| `API_KEY` | — | Validated against X-API-Key header |
+| `APP_ENV` | `development` | `production` disables `/docs`, marks cookies `Secure` |
+| `LOGIN_USERNAME` | — | Login username; **set both to enable login** |
+| `LOGIN_PASSWORD` | — | Login password (`secrets.token_urlsafe(32)`) |
+| `SESSION_SECRET` | random | Cookie signing key (`secrets.token_hex(32)`); set it or sessions die on restart |
+| `SESSION_TTL_HOURS` | `4` | Session lifetime |
+| `AUTH_REQUIRED` | `false` | Require API key on all endpoints (scripts) |
+| `API_KEY` | — | Validated against `X-API-Key` header (never sent to the browser) |
+| `MAX_CONCURRENT_JOBS` | `4` | Concurrent PDF parses across all requests |
 | `MAX_UPLOAD_SIZE_MB` | `50` | Upload limit |
 | `CLEANUP_INTERVAL_MINUTES` | `30` | Expired task cleanup interval |
 | `TASK_TTL_MINUTES` | `60` | Task retention duration |

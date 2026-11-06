@@ -8,9 +8,15 @@
 # Or load from tar: podman load -i pdf-signer.tar
 #
 # Environment variables (set before running):
-#   API_KEY             Auto-generated if empty (shown at startup)
-#   AUTH_REQUIRED       true/false (default: auto if API_KEY is set)
-#   MAX_UPLOAD_SIZE_MB  50
+#   LOGIN_USERNAME     Login username (default: admin, generated on first run)
+#   LOGIN_PASSWORD     Login password (generated & printed if empty)
+#   SESSION_SECRET     Session signing key (generated if empty)
+#   API_KEY            Optional, for scripts using X-API-Key
+#   AUTH_REQUIRED      true/false (default: auto if API_KEY is set)
+#   MAX_UPLOAD_SIZE_MB 50
+#   BIND               Host address to publish (default: 127.0.0.1 — loopback only.
+#                      Use 0.0.0.0 ONLY if you understand that login credentials
+#                      then travel over the network in clear text)
 
 set -e
 
@@ -18,6 +24,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PORT="${1:-8000}"
 IMAGE_TAG="${2:-pdf-signer:latest}"
 CONTAINER_NAME="pdf-signer"
+BIND="${BIND:-127.0.0.1}"
 
 # Check if image exists
 if ! podman image exists "$IMAGE_TAG" 2>/dev/null; then
@@ -34,37 +41,53 @@ if podman ps --format '{{.Names}}' | grep -q "^$CONTAINER_NAME$"; then
     podman rm "$CONTAINER_NAME" >/dev/null
 fi
 
-# Generate API key if not set
-if [ -z "$API_KEY" ] && [ "${AUTH_REQUIRED:-true}" != "false" ]; then
-    API_KEY=$(openssl rand -base64 32)
-    GENERATED_KEY=1
+# Generate login credentials if not set — the app is never left wide open
+if [ -z "$LOGIN_PASSWORD" ]; then
+    LOGIN_PASSWORD=$(openssl rand -base64 24)
+    GENERATED_LOGIN=1
+fi
+LOGIN_USERNAME="${LOGIN_USERNAME:-admin}"
+if [ -z "$SESSION_SECRET" ]; then
+    SESSION_SECRET=$(openssl rand -hex 32)
 fi
 
 ENV_FILE=$(mktemp)
 trap 'rm -f "$ENV_FILE"' EXIT
+chmod 600 "$ENV_FILE"
 
 cat > "$ENV_FILE" <<-EOF
+LOGIN_USERNAME=${LOGIN_USERNAME}
+LOGIN_PASSWORD=${LOGIN_PASSWORD}
+SESSION_SECRET=${SESSION_SECRET}
+SESSION_TTL_HOURS=${SESSION_TTL_HOURS:-4}
 API_KEY=${API_KEY:-}
 AUTH_REQUIRED=${AUTH_REQUIRED:-true}
 MAX_UPLOAD_SIZE_MB=${MAX_UPLOAD_SIZE_MB:-50}
 EOF
 
 echo "=== PDF Signer Container ==="
-echo "  URL:      http://127.0.0.1:$PORT"
-if [ -n "$API_KEY" ]; then
-    echo "  Auth:     enabled"
-    if [ -n "$GENERATED_KEY" ]; then
-        echo "  API Key:  $API_KEY (save this!)"
-    fi
+echo "  URL:      http://${BIND}:$PORT"
+if [ "$BIND" != "127.0.0.1" ] && [ "$BIND" != "localhost" ]; then
+    echo ""
+    echo "  PERINGATAN: BIND=$BIND mengekspos port ke jaringan tanpa TLS."
+    echo "  Kata sandi login akan terkirim polos. Gunakan reverse proxy TLS"
+    echo "  (podman-compose --profile production) untuk akses lintas-jaringan."
+    echo ""
+fi
+if [ -n "$GENERATED_LOGIN" ]; then
+    echo "  Login:    $LOGIN_USERNAME / $LOGIN_PASSWORD   (SIMPAN INI!)"
 else
-    echo "  Auth:     disabled"
+    echo "  Login:    $LOGIN_USERNAME"
+fi
+if [ -n "$API_KEY" ]; then
+    echo "  API Key:  $API_KEY"
 fi
 echo ""
 
 podman run -d \
     --name "$CONTAINER_NAME" \
     --env-file "$ENV_FILE" \
-    -p "$PORT:8000" \
+    -p "$BIND:$PORT:8000" \
     --restart unless-stopped \
     --security-opt no-new-privileges \
     --read-only \

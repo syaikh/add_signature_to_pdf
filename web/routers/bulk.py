@@ -1,35 +1,40 @@
 import asyncio
-import io
 import logging
 import os
 import zipfile
 from typing import List
 
 from fastapi import APIRouter, Depends, File, Form, UploadFile, HTTPException
-from fastapi.responses import FileResponse, Response
-from PIL import Image
+from fastapi.responses import FileResponse
 
-from src.core.transparency import image_to_png_bytes, make_transparent
 from src.processing.pipeline import process_pdf
-from web.dependencies import verify_api_key
+from web.dependencies import require_login
+from web.ratelimit import rate_limit
 from web.security import (
     MAX_BULK_FILES,
-    validate_image,
-    validate_pdf_extension,
-    validate_pdf_header,
-    validate_pdf_size,
-    sanitize_filename,
+    MAX_SIGNER_NAME_LENGTH,
+    MAX_UPLOAD_BYTES,
     secure_filename_for_download,
+    sanitize_filename,
+)
+from web.services import (
+    PROCESSING_SEMAPHORE,
+    prepare_signature_image,
+    read_upload,
+    validate_and_read_pdf,
 )
 from web.session import store, TaskStatus
 
 log = logging.getLogger(__name__)
-router = APIRouter(dependencies=[Depends(verify_api_key)])
+router = APIRouter(dependencies=[Depends(require_login)])
 
-_CONCURRENCY_LIMIT = 5
+# Batas per-IP, dipisah per endpoint agar polling tidak menguras kuota sign.
+_SIGN_PER_MINUTE = 3
+_STATUS_PER_MINUTE = 60
+_DOWNLOAD_PER_MINUTE = 30
 
 
-@router.post("/api/bulk/sign")
+@router.post("/api/bulk/sign", dependencies=[Depends(rate_limit(_SIGN_PER_MINUTE))])
 async def sign_bulk(
     pdfs: List[UploadFile] = File(...),
     signature_image: UploadFile = File(...),
@@ -41,25 +46,23 @@ async def sign_bulk(
     if len(pdfs) > MAX_BULK_FILES:
         raise HTTPException(400, f"Maksimal {MAX_BULK_FILES} file per batch")
 
-    if len(signer_name) > 200:
+    if len(signer_name) > MAX_SIGNER_NAME_LENGTH:
         raise HTTPException(400, "Nama penandatangan terlalu panjang")
 
     task = store.create()
     task.total = len(pdfs)
     task.status = TaskStatus.PROCESSING
 
-    sig_bytes = await signature_image.read()
     try:
-        validate_image(sig_bytes)
-        pil_image = Image.open(io.BytesIO(sig_bytes))
-        transparent = make_transparent(pil_image)
+        sig_bytes = await read_upload(signature_image, MAX_UPLOAD_BYTES)
+        image_bytes, aspect_ratio = await asyncio.to_thread(
+            prepare_signature_image, sig_bytes
+        )
     except ValueError as exc:
-        task.status = TaskStatus.FAILED
+        store.remove(task.task_id)
         raise HTTPException(400, str(exc))
 
-    image_bytes = image_to_png_bytes(transparent)
-    aspect_ratio = transparent.width / transparent.height if transparent.height else 1.0
-
+    _CONCURRENCY_LIMIT = 5
     sem = asyncio.Semaphore(_CONCURRENCY_LIMIT)
 
     async def process_one(pdf: UploadFile) -> None:
@@ -67,15 +70,11 @@ async def sign_bulk(
         task.current_file = safe_filename
         async with sem:
             try:
-                validate_pdf_extension(pdf.filename)
-                header = await pdf.read(5)
-                validate_pdf_header(header)
-                pdf_bytes = header + await pdf.read()
-                validate_pdf_size(pdf_bytes)
-
-                result_bytes = await asyncio.to_thread(
-                    process_pdf, pdf_bytes, signer_name, image_bytes, aspect_ratio
-                )
+                pdf_bytes = await validate_and_read_pdf(pdf)
+                async with PROCESSING_SEMAPHORE:
+                    result_bytes = await asyncio.to_thread(
+                        process_pdf, pdf_bytes, signer_name, image_bytes, aspect_ratio
+                    )
 
                 out_path = os.path.join(task.temp_dir, safe_filename)
                 with open(out_path, "wb") as f:
@@ -106,7 +105,10 @@ async def sign_bulk(
     return {"task_id": task.task_id}
 
 
-@router.get("/api/bulk/tasks/{task_id}/status")
+@router.get(
+    "/api/bulk/tasks/{task_id}/status",
+    dependencies=[Depends(rate_limit(_STATUS_PER_MINUTE))],
+)
 async def bulk_status(task_id: str):
     task = store.get(task_id, check_rate_limit=True)
     if not task:
@@ -121,7 +123,10 @@ async def bulk_status(task_id: str):
     }
 
 
-@router.get("/api/bulk/tasks/{task_id}/download")
+@router.get(
+    "/api/bulk/tasks/{task_id}/download",
+    dependencies=[Depends(rate_limit(_DOWNLOAD_PER_MINUTE))],
+)
 async def bulk_download(task_id: str):
     task = store.get(task_id, check_rate_limit=True)
     if not task:
@@ -138,7 +143,10 @@ async def bulk_download(task_id: str):
     )
 
 
-@router.get("/api/bulk/tasks/{task_id}/download/{filename:path}")
+@router.get(
+    "/api/bulk/tasks/{task_id}/download/{filename:path}",
+    dependencies=[Depends(rate_limit(_DOWNLOAD_PER_MINUTE))],
+)
 async def bulk_download_file(task_id: str, filename: str):
     task = store.get(task_id)
     if not task:

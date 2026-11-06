@@ -49,12 +49,24 @@ class TaskStore:
         return task
 
     def get(self, task_id: str, check_rate_limit: bool = False) -> Optional[BulkTask]:
+        task = self._tasks.get(task_id)
+        if task is None:
+            # ID yang tidak dikenal tidak pernah dicatat — mencegah pertumbuhan
+            # memori tak terbatas lewat tebakan ID acak.
+            return None
         if check_rate_limit:
             count = self._access_counts.get(task_id, 0) + 1
             self._access_counts[task_id] = count
             if count > self._access_limit:
                 return None
-        return self._tasks.get(task_id)
+        return task
+
+    def remove(self, task_id: str) -> None:
+        """Hapus task beserta direktori sementaranya segera (tanpa menunggu TTL)."""
+        task = self._tasks.pop(task_id, None)
+        self._access_counts.pop(task_id, None)
+        if task and task.temp_dir and os.path.isdir(task.temp_dir):
+            shutil.rmtree(task.temp_dir, ignore_errors=True)
 
     def cleanup_expired(self) -> None:
         now = time.time()
@@ -63,10 +75,11 @@ class TaskStore:
             if now - t.created_at > self._ttl
         ]
         for tid in expired:
-            task = self._tasks.pop(tid, None)
-            if task and task.temp_dir and os.path.isdir(task.temp_dir):
-                shutil.rmtree(task.temp_dir, ignore_errors=True)
-                log.debug("Removed temp dir for task %s", tid)
+            self.remove(tid)
+        # Buang penghitung akses yang sudah tidak punya task.
+        for tid in list(self._access_counts):
+            if tid not in self._tasks:
+                self._access_counts.pop(tid, None)
         if expired:
             log.info("Cleaned up %d expired tasks", len(expired))
 

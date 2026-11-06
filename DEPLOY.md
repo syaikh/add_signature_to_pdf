@@ -169,21 +169,39 @@ cp /opt/pdf-signer/deploy/.env.example /opt/pdf-signer/.env
 nano /opt/pdf-signer/.env   # or vi, or any text editor
 ```
 
-At minimum, set `API_KEY` to a random key. Generate one with:
+At minimum, configure a login. Generate the values with:
 
 ```bash
-python3 -c "import secrets; print(secrets.token_hex(32))"
+python3 -c "import secrets; print(secrets.token_urlsafe(32))"   # LOGIN_PASSWORD
+python3 -c "import secrets; print(secrets.token_hex(32))"       # SESSION_SECRET
 ```
 
 Example `.env` for production:
 
 ```bash
 APP_ENV=production
-AUTH_REQUIRED=true
-API_KEY=<paste-the-generated-key>
 DOMAIN=localhost
 PORT=8000
+
+# Login (required to keep the app private)
+LOGIN_USERNAME=admin
+LOGIN_PASSWORD=<paste-the-generated-password>
+SESSION_SECRET=<paste-the-generated-secret>
+SESSION_TTL_HOURS=4
+
+# Optional: API key for scripts/curl (X-API-Key), not used by the browser
+AUTH_REQUIRED=false
+API_KEY=
 ```
+
+Lock the file down — it holds your password and session key:
+
+```bash
+chmod 600 /opt/pdf-signer/.env
+```
+
+> `SESSION_SECRET` must stay stable across restarts, otherwise everyone is
+> logged out whenever the container restarts.
 
 ---
 
@@ -191,15 +209,29 @@ PORT=8000
 
 Choose **one** of these two methods:
 
-#### Option A: Standalone (simple, no HTTPS)
+#### Option A: Standalone (loopback only, no HTTPS)
 
 ```bash
 cd /opt/pdf-signer
 ./deploy/run-container.sh 8000
 ```
 
-This runs the app container directly on port 8000. Access at `http://<vps-ip>:8000`.  
-If you need auth, set `API_KEY` and `AUTH_REQUIRED=true` in `.env` beforehand.
+This runs the app container bound to **`127.0.0.1:8000`** and prints a
+generated login (`admin / <password>`) — save it. Nothing outside the host can
+reach the port, so this mode is for local use or an SSH tunnel:
+
+```bash
+ssh -L 8000:127.0.0.1:8000 user@your-server-ip
+# then open http://localhost:8000 locally
+```
+
+To expose it on the LAN **without TLS** (only acceptable on a trusted single
+subnet, and only if you accept that login credentials then cross the network in
+clear text):
+
+```bash
+BIND=0.0.0.0 ./deploy/run-container.sh 8000
+```
 
 #### Option B: With Caddy proxy (production, auto-HTTPS)
 
@@ -221,14 +253,23 @@ The `-d` flag means "detached" — the server keeps running in the background.
 podman ps
 # You should see a container named "pdf-signer_app_1"
 
-# Test the API
-curl http://localhost:8000/api/sign -X POST \
-  -F "pdf=@/path/to/some/file.pdf" \
-  -F "signature_image=@/path/to/signature.png" \
-  -F "signer_name=Test"
+# Test login (use the credentials printed at startup)
+curl -c /tmp/pdfsigner.cookies -X POST http://localhost:8000/api/login \
+  -H 'Content-Type: application/json' \
+  -d '{"username":"admin","password":"<the-generated-password>"}'
+
+# Test a protected endpoint using the session cookie
+curl -b /tmp/pdfsigner.cookies http://localhost:8000/api/session
+
+# Scripts can use an API key instead, when API_KEY is set
+curl -H "X-API-Key: $API_KEY" http://localhost:8000/api/session
 ```
 
-**If the API returns a signed PDF:** It works.
+**If login returns `{"ok":true}` and the endpoints respond instead of `401`:**
+it works.
+
+**A `401` from any endpoint** means the session cookie (or API key) is missing
+or expired — log in again.
 
 **If you set `DOMAIN` to a real domain (e.g., `sign.example.com`):** Start with TLS:
 
@@ -339,26 +380,33 @@ Use the start script (recommended):
 ./start-web.sh
 ```
 
-This auto-generates a random API key on first run and prints it.  
+This generates login credentials and an API key on first run and prints them —
+**save them**, and keep `.env` at `chmod 600`.
 Or manually:
 
 ```bash
 cp deploy/.env.example .env
-nano .env   # set API_KEY and AUTH_REQUIRED=true
+nano .env   # fill LOGIN_USERNAME, LOGIN_PASSWORD, SESSION_SECRET
 
-# Generate an API key:
-python3 -c "import secrets; print(secrets.token_hex(32))"
+# Generate the secrets:
+python3 -c "import secrets; print(secrets.token_urlsafe(32))"  # password
+python3 -c "import secrets; print(secrets.token_hex(32))"      # session key
+chmod 600 .env
 
-# Run the server:
-.venv/bin/uvicorn web.app:app --host 0.0.0.0 --port 8000
+# Run the server (loopback — nginx/Caddy in Step 6 sits in front):
+.venv/bin/uvicorn web.app:app --host 127.0.0.1 --port 8000 --proxy-headers
 ```
+
+`--proxy-headers` makes the app trust `X-Forwarded-For` **only from
+`127.0.0.1`**, so the per-IP rate limiting sees real client addresses when a
+local reverse proxy is in front, while direct LAN connections can't spoof them.
 
 To keep it running after you close SSH, use **tmux** or **systemd**:
 
 ```bash
 # Option A: tmux (quick & simple)
 tmux new -s pdf-signer
-.venv/bin/uvicorn web.app:app --host 0.0.0.0 --port 8000
+.venv/bin/uvicorn web.app:app --host 127.0.0.1 --port 8000 --proxy-headers
 # Press Ctrl+B then D to detach
 # Reattach later with: tmux attach -t pdf-signer
 
@@ -464,17 +512,65 @@ Add this line:
 
 ## Security Checklist
 
-Before exposing the web app to the internet, verify each:
+Before exposing the web app — to the internet **or to an office LAN** — verify each:
 
 | Item | How to check |
 |------|--------------|
-| API authentication enabled | `.env` has `AUTH_REQUIRED=true` |
-| API key is a strong random hex string | Generated with `secrets.token_hex(32)` (64 chars) |
+| Login is enabled | `.env` has `LOGIN_USERNAME` **and** `LOGIN_PASSWORD` |
+| Password is a long random string | Generated with `secrets.token_urlsafe(32)` |
+| Session key is stable | `SESSION_SECRET` set (otherwise restarts log everyone out) |
+| `.env` is not world-readable | `stat -c '%a' .env` → `600` |
 | HTTPS is enforced | Visit `https://your-domain.com` — no security warnings |
+| App is not reachable directly | `podman port pdf-signer_app_1` shows `127.0.0.1:8000` |
 | Firewall blocks unused ports | `sudo ufw status` — only 22, 80, 443 open |
+| API docs hidden | `APP_ENV=production` → `/docs` serves the SPA, not Swagger |
 | Container runs as non-root | Already set in `Containerfile` (`USER appuser`) |
 | Upload size is limited | `.env` has `MAX_UPLOAD_SIZE_MB=50` |
+| Concurrent jobs are capped | `.env` has `MAX_CONCURRENT_JOBS=4` |
+| Sessions expire | `.env` has `SESSION_TTL_HOURS=4` |
 | Expired tasks are cleaned up | `.env` has `CLEANUP_INTERVAL_MINUTES=30` |
+| SELinux volume mounts relabelled | Volume paths end in `:ro,Z` (Fedora/RHEL) |
+
+### Office LAN & shared workstations
+
+Deploying this on a PC that colleagues can reach — or share physically — has a
+different threat model than a VPS:
+
+1. **Never serve login over plain HTTP to a LAN.** The password and session
+   cookie cross the wire unencrypted; anyone able to sniff the segment
+   (or spoof ARP on it) gets a working session. Pick one:
+   - **TLS via Caddy on the office host** (recommended): give the PC a name in
+     your office DNS/hosts file and run the `production` profile with
+     `DOMAIN=office-signer.lan`. Use `tls internal` in the Caddyfile if you
+     don't have a public domain — Caddy will trust its own local CA; browsers
+     will warn once, which you can accept for an internal name.
+   - **Loopback + SSH tunnel**: run standalone (`BIND=127.0.0.1`, the default)
+     and have each user connect with `ssh -L 8000:127.0.0.1:8000 <host>`.
+     No TLS setup, but every user needs SSH access.
+   - Plain `BIND=0.0.0.0` HTTP is only acceptable if you have verified the
+     office network is a single trusted segment with no guests — and even
+     then it is a compromise, not a recommendation.
+
+2. **Bind to loopback when a proxy exists.** The compose file publishes
+   `127.0.0.1:8000` precisely so LAN clients cannot bypass Caddy's TLS,
+   headers and logging.
+
+3. **The browser is shared too.** A session cookie lives in the browser
+   profile, and signed PDFs land in `~/Downloads`:
+   - Tell users to click **Keluar** and close the browser when finished.
+   - `SESSION_TTL_HOURS` is the backstop — it ends the session even if they
+     walk away without logging out.
+   - Anyone walking up to an unlocked, logged-in browser has full access.
+     Screen lock policy is part of this feature.
+
+4. **There is no per-user audit trail.** One shared password means the server
+   cannot tell *which* colleague signed a document; the Caddy access log
+   records only IP addresses. If you need attribution, give each person their
+   own account (not implemented — see `PLAN_AUTH_HARDENING.md`).
+
+5. **Rotate when someone leaves.** Change `LOGIN_PASSWORD` in `.env` and
+   restart — old sessions stay valid until they expire, so also change
+   `SESSION_SECRET` to invalidate every session at once.
 
 ### Set Up the Firewall
 
@@ -493,14 +589,20 @@ sudo ufw status
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `APP_ENV` | `development` | `development` or `production` |
-| `AUTH_REQUIRED` | `false` | Set to `true` to require API key |
-| `API_KEY` | — | Your secret key (generate with `secrets.token_hex(32)`) |
+| `APP_ENV` | `development` | `production` hides `/docs` + `/openapi.json`, marks cookies `Secure` |
+| `LOGIN_USERNAME` | — | Login username; set **both** login vars to require login |
+| `LOGIN_PASSWORD` | — | Login password — `secrets.token_urlsafe(32)` |
+| `SESSION_SECRET` | random | Cookie signing key — `secrets.token_hex(32)`; keep stable across restarts |
+| `SESSION_TTL_HOURS` | `4` | How long a login stays valid |
+| `AUTH_REQUIRED` | `false` | Set to `true` to require `X-API-Key` on all endpoints |
+| `API_KEY` | — | Secret key for scripts (`secrets.token_hex(32)`); never sent to the browser |
+| `MAX_CONCURRENT_JOBS` | `4` | PDFs parsed simultaneously across all requests |
 | `DOMAIN` | `localhost` | Your domain name (e.g., `sign.example.com`) |
-| `PORT` | `8000` | Port the container listens on |
+| `PORT` | `8000` | Port the container listens on (published on `127.0.0.1` by default) |
 | `MAX_UPLOAD_SIZE_MB` | `50` | Maximum file upload size |
 | `CLEANUP_INTERVAL_MINUTES` | `30` | How often to clean up old signing tasks |
 | `TASK_TTL_MINUTES` | `60` | How long to keep completed tasks |
+| `BIND` | `127.0.0.1` | `run-container.sh` only — host address to publish |
 
 ---
 
@@ -536,13 +638,42 @@ Rootless Podman uses `pasta` networking which may drop IPv6 loopback connections
 curl http://127.0.0.1:8000/api/health
 ```
 
-### SELinux blocks file access
+### SELinux blocks file access (Fedora/RHEL)
 
-If you see "Permission denied" errors with volumes, add `:Z` to the volume path or temporarily disable SELinux:
+Symptoms: `Permission denied` from the container, or an **SELinux Alert**
+saying `container_t` was denied read access on a file under your home
+directory (`user_home_t`).
+
+Fix: relabel the mounted path with `:Z` (single container) or `:z` (shared by
+several containers):
+
+```yaml
+volumes:
+  - ./Caddyfile:/etc/caddy/Caddyfile:ro,Z
+```
+
+For a one-off diagnostic container you can use `--security-opt label=disable`
+instead — that is what `caddy validate` runs need:
 
 ```bash
-sudo setenforce 0
+podman run --rm --security-opt label=disable \
+  -v "$PWD/deploy/Caddyfile:/etc/caddy/Caddyfile:ro" \
+  docker.io/library/caddy:2 caddy validate --config /etc/caddy/Caddyfile
 ```
+
+**Do not "fix" this by weakening the policy:**
+
+```bash
+# DON'T — disables protection for the whole host
+sudo setenforce 0
+
+# DON'T — permanently allows every container to read your home files
+ausearch -c caddy --raw | audit2allow -M my-caddy && sudo semodule -i my-caddy.pp
+```
+
+`setenforce 0` reverts on reboot anyway (so it silently stops working), and an
+`audit2allow` module is a permanent, host-wide hole that no audit trail will
+remind you to remove.
 
 ### Can't connect to the web app
 
@@ -556,6 +687,40 @@ curl http://localhost:8000/api/health
 # Check if firewall allows it
 sudo ufw status
 ```
+
+### 401 on every endpoint
+
+```bash
+# The session cookie is missing or expired. Log in:
+curl -c cookies.txt -X POST http://localhost:8000/api/login \
+  -H 'Content-Type: application/json' \
+  -d '{"username":"admin","password":"<password>"}'
+curl -b cookies.txt http://localhost:8000/api/session
+```
+
+For scripts, send `X-API-Key: $API_KEY` instead (when `API_KEY` is set).
+
+### 429 "Terlalu banyak percobaan login"
+
+That IP failed 10 login attempts and is locked for 15 minutes. The lockout is
+per-IP and in-memory: other people are unaffected, and it clears on its own or
+when the container restarts (`podman restart pdf-signer_app_1`).
+
+### Everyone gets logged out on every restart
+
+`SESSION_SECRET` is not set, so the server generates an ephemeral key that dies
+with the process. Put a fixed value in `.env`:
+
+```bash
+python3 -c "import secrets; print(secrets.token_hex(32))"
+```
+
+### Caddy fails with `unrecognized directive: rate_limit`
+
+The stock `caddy:2` image does not include the rate-limit module. This guide's
+`deploy/Caddyfile` no longer uses it (rate limiting now lives in the app). If
+you added your own `rate_limit` block, remove it or build a custom image with
+`xcaddy`.
 
 ---
 

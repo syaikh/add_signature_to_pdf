@@ -1,8 +1,12 @@
+import importlib
+import json
 import os
 import sys
 import tempfile
 import unittest
+import uuid
 from pathlib import Path
+from unittest import mock
 from unittest.mock import MagicMock
 
 import numpy as np
@@ -129,6 +133,398 @@ class TestSecurity(unittest.TestCase):
             sec.validate_image(buf.read())
         finally:
             sec.MAX_IMAGE_PIXELS = orig
+
+
+# ---------------------------------------------------------------------------
+# Autentikasi & hardening web
+# ---------------------------------------------------------------------------
+
+_MODULE_ORDER = [
+    "web.auth",
+    "web.dependencies",
+    "web.routers.auth",
+    "web.routers.sign",
+    "web.routers.bulk",
+    "web.routers.preview",
+    "web.app",
+]
+
+_ENV_KEYS = (
+    "LOGIN_USERNAME",
+    "LOGIN_PASSWORD",
+    "SESSION_SECRET",
+    "API_KEY",
+    "AUTH_REQUIRED",
+    "APP_ENV",
+)
+
+
+def _reload_web_app():
+    """Muat ulang modul web agar membaca nilai env yang sedang dipatch."""
+    for name in _MODULE_ORDER:
+        module = importlib.import_module(name)
+        importlib.reload(module)
+    return sys.modules["web.app"].app
+
+
+class _WebEnvTestCase(unittest.TestCase):
+    """Base: patch env, muat ulang aplikasi, siapkan TestClient."""
+
+    ENV: dict = {}
+
+    @classmethod
+    def setUpClass(cls):
+        cls._env_patcher = mock.patch.dict(os.environ, cls.ENV, clear=False)
+        cls._env_patcher.start()
+        for key in _ENV_KEYS:
+            if key not in cls.ENV:
+                os.environ.pop(key, None)
+        cls.app = _reload_web_app()
+        from fastapi.testclient import TestClient
+
+        cls.client = TestClient(cls.app)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._env_patcher.stop()
+        _reload_web_app()
+
+    @classmethod
+    def new_client(cls, ip="testclient"):
+        from fastapi.testclient import TestClient
+
+        return TestClient(cls.app, client=(ip, 50000))
+
+    @staticmethod
+    def status_probe(client):
+        """Endpoint ber-auth tapi murah: 401 = belum masuk, 404 = sudah masuk."""
+        return client.get(f"/api/bulk/tasks/{uuid.uuid4().hex}/status")
+
+
+class TestAuthEndpoints(_WebEnvTestCase):
+    ENV = {
+        "LOGIN_USERNAME": "alice",
+        "LOGIN_PASSWORD": "correct horse battery staple",
+        "SESSION_SECRET": "0123456789abcdef0123456789abcdef",
+        "SESSION_TTL_HOURS": "4",
+    }
+
+    def test_protected_endpoint_requires_session(self):
+        self.assertEqual(self.status_probe(self.client).status_code, 401)
+
+    def test_session_endpoint_is_public(self):
+        res = self.client.get("/api/session")
+        self.assertEqual(res.status_code, 200)
+        data = res.json()
+        self.assertFalse(data["authenticated"])
+        self.assertTrue(data["login_enabled"])
+
+    def test_config_does_not_leak_secrets(self):
+        res = self.client.get("/api/config")
+        self.assertEqual(res.status_code, 200)
+        data = res.json()
+        self.assertNotIn("api_key", data)
+        self.assertTrue(data["login_enabled"])
+
+    def test_login_rejects_wrong_password(self):
+        client = self.new_client()
+        res = client.post(
+            "/api/login", json={"username": "alice", "password": "wrong"}
+        )
+        self.assertEqual(res.status_code, 401)
+        self.assertIn("detail", res.json())
+        self.assertEqual(self.status_probe(client).status_code, 401)
+
+    def test_login_sets_httponly_cookie_and_grants_access(self):
+        client = self.new_client()
+        res = client.post(
+            "/api/login", json={"username": "alice", "password": "correct horse battery staple"}
+        )
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.json()["mode"], "password")
+
+        raw = res.headers.get_list("set-cookie")
+        cookie_line = ";".join(raw).lower()
+        self.assertIn("httponly", cookie_line)
+        self.assertIn("samesite=lax", cookie_line)
+        self.assertNotIn("secure", cookie_line)  # APP_ENV bukan produksi
+
+        self.assertEqual(self.status_probe(client).status_code, 404)
+
+        session = client.get("/api/session").json()
+        self.assertTrue(session["authenticated"])
+        self.assertEqual(session["username"], "alice")
+
+    def test_tampered_cookie_is_rejected(self):
+        from web.auth import COOKIE_NAME, sign_session
+
+        client = self.new_client()
+        token = sign_session({"sub": "alice"})
+        client.cookies.set(COOKIE_NAME, token + "tampered")
+        self.assertEqual(self.status_probe(client).status_code, 401)
+
+    def test_logout_clears_session(self):
+        client = self.new_client()
+        client.post("/api/login", json={"username": "alice", "password": "correct horse battery staple"})
+        self.assertEqual(self.status_probe(client).status_code, 404)
+        client.post("/api/logout")
+        self.assertEqual(self.status_probe(client).status_code, 401)
+
+    def test_docs_enabled_outside_production(self):
+        res = self.client.get("/docs")
+        self.assertEqual(res.status_code, 200)
+        self.assertIn("text/html", res.headers.get("content-type", ""))
+
+    def test_oversized_body_rejected_before_parsing(self):
+        import web.app as app_module
+
+        client = self.new_client()
+        with mock.patch.object(app_module, "_BODY_LIMIT", 64):
+            res = client.post(
+                "/api/login",
+                content=b'{"username":"' + b"x" * 200 + b'"}',
+                headers={"content-type": "application/json"},
+            )
+        self.assertEqual(res.status_code, 413)
+
+    def test_sign_endpoint_rate_limited_per_ip(self):
+        client = self.new_client()
+        client.post("/api/login", json={"username": "alice", "password": "correct horse battery staple"})
+        statuses = [client.post("/api/sign").status_code for _ in range(15)]
+        self.assertIn(429, statuses)
+        # Sebelum kuota habis, request ditolak karena tidak ada file — bukan 401.
+        self.assertTrue(any(code == 422 for code in statuses))
+
+
+class TestProductionHardening(_WebEnvTestCase):
+    ENV = {
+        "LOGIN_USERNAME": "alice",
+        "LOGIN_PASSWORD": "s3cret",
+        "SESSION_SECRET": "0123456789abcdef0123456789abcdef",
+        "APP_ENV": "production",
+    }
+
+    def test_api_docs_disabled_in_production(self):
+        self.assertIsNone(self.app.docs_url)
+        self.assertIsNone(self.app.openapi_url)
+        res = self.client.get("/openapi.json")
+        # Tidak pernah mengembalikan spesifikasi OpenAPI (jatuh ke fallback SPA).
+        self.assertNotIn("swagger", res.text.lower())
+        self.assertNotIn('"openapi"', res.text)
+
+    def test_security_headers_always_present(self):
+        res = self.client.get("/api/health")
+        self.assertEqual(res.headers.get("x-content-type-options"), "nosniff")
+        self.assertEqual(res.headers.get("x-frame-options"), "DENY")
+        self.assertIn("frame-ancestors 'none'", res.headers.get("content-security-policy", ""))
+
+
+class TestLegacyApiKeyAuth(_WebEnvTestCase):
+    ENV = {
+        "API_KEY": "unit-test-key-123",
+        "AUTH_REQUIRED": "true",
+    }
+
+    def test_endpoint_rejects_missing_key(self):
+        self.assertEqual(self.status_probe(self.client).status_code, 403)
+
+    def test_endpoint_accepts_valid_key(self):
+        res = self.status_probe_with_key("unit-test-key-123")
+        self.assertEqual(res.status_code, 404)
+
+    def status_probe_with_key(self, key):
+        client = self.new_client()
+        return client.get(
+            f"/api/bulk/tasks/{uuid.uuid4().hex}/status",
+            headers={"X-API-Key": key},
+        )
+
+    def test_session_reports_api_key_mode(self):
+        client = self.new_client()
+        data = client.get(
+            "/api/session", headers={"X-API-Key": "unit-test-key-123"}
+        ).json()
+        self.assertTrue(data["authenticated"])
+        self.assertFalse(data["login_enabled"])
+
+    def test_config_still_never_returns_key(self):
+        data = self.client.get("/api/config").json()
+        self.assertNotIn("api_key", data)
+        self.assertNotIn("unit-test-key-123", json.dumps(data))
+
+    def test_login_accepts_api_key_as_password(self):
+        client = self.new_client()
+        ok = client.post(
+            "/api/login", json={"username": "", "password": "unit-test-key-123"}
+        )
+        self.assertEqual(ok.status_code, 200)
+        self.assertEqual(ok.json()["mode"], "api_key")
+
+        bad = client.post(
+            "/api/login", json={"username": "", "password": "wrong-key"}
+        )
+        self.assertEqual(bad.status_code, 401)
+
+
+class TestLoginLockout(_WebEnvTestCase):
+    ENV = {
+        "LOGIN_USERNAME": "alice",
+        "LOGIN_PASSWORD": "correct horse battery staple",
+        "SESSION_SECRET": "0123456789abcdef0123456789abcdef",
+    }
+
+    def test_lockout_after_repeated_failures(self):
+        from web.auth import MAX_FAILURES
+
+        client = self.new_client(ip="203.0.113.10")
+        for _ in range(MAX_FAILURES):
+            res = client.post(
+                "/api/login", json={"username": "alice", "password": "wrong"}
+            )
+            self.assertEqual(res.status_code, 401)
+
+        # Kredensial benar pun tetap ditolak selama masa kunci.
+        res = client.post(
+            "/api/login",
+            json={"username": "alice", "password": "correct horse battery staple"},
+        )
+        self.assertEqual(res.status_code, 429)
+
+        # IP lain tidak terdampak.
+        other = self.new_client(ip="203.0.113.11")
+        res = other.post(
+            "/api/login",
+            json={"username": "alice", "password": "correct horse battery staple"},
+        )
+        self.assertEqual(res.status_code, 200)
+
+    def test_successful_login_resets_counter(self):
+        from web.auth import MAX_FAILURES
+
+        client = self.new_client(ip="203.0.113.12")
+        for _ in range(MAX_FAILURES - 1):
+            res = client.post(
+                "/api/login", json={"username": "alice", "password": "wrong"}
+            )
+            self.assertEqual(res.status_code, 401)
+        res = client.post(
+            "/api/login",
+            json={"username": "alice", "password": "correct horse battery staple"},
+        )
+        self.assertEqual(res.status_code, 200)
+
+
+class TestAuthUnitFunctions(unittest.TestCase):
+    def setUp(self):
+        self._patcher = mock.patch.dict(
+            os.environ,
+            {
+                "SESSION_SECRET": "unit-secret-0123456789",
+                "LOGIN_USERNAME": "alice",
+                "LOGIN_PASSWORD": "s3cret",
+                "SESSION_TTL_HOURS": "4",
+            },
+            clear=False,
+        )
+        self._patcher.start()
+
+    def tearDown(self):
+        self._patcher.stop()
+
+    def test_sign_and_verify_roundtrip(self):
+        from web.auth import sign_session, verify_session
+
+        token = sign_session({"sub": "alice"})
+        payload = verify_session(token)
+        self.assertIsNotNone(payload)
+        self.assertEqual(payload["sub"], "alice")
+        self.assertGreater(payload["exp"], payload["iat"])
+
+    def test_tampered_token_rejected(self):
+        from web.auth import sign_session, verify_session
+
+        token = sign_session({"sub": "alice"})
+        self.assertIsNotNone(verify_session(token))
+
+        # Signature diubah / dipotong
+        self.assertIsNone(verify_session(token + "x"))
+        self.assertIsNone(verify_session(token[:-1]))
+
+        # Isi payload diubah (posisi tengah: semua bit berarti)
+        payload, _, signature = token.partition(".")
+        idx = len(payload) // 2
+        swapped = "A" if payload[idx] != "A" else "B"
+        forged_payload = payload[:idx] + swapped + payload[idx + 1:]
+        self.assertIsNone(verify_session(f"{forged_payload}.{signature}"))
+
+        self.assertIsNone(verify_session(""))
+        self.assertIsNone(verify_session(None))
+        self.assertIsNone(verify_session("not-a-token"))
+        self.assertIsNone(verify_session("onlyonepart"))
+
+    def test_expired_token_rejected(self):
+        from web.auth import sign_session, verify_session
+
+        self.assertIsNone(verify_session(sign_session({"sub": "alice"}, ttl=-5)))
+
+    def test_token_signed_with_other_secret_rejected(self):
+        from web.auth import sign_session, verify_session
+
+        token = sign_session({"sub": "alice"})
+        with mock.patch.dict(os.environ, {"SESSION_SECRET": "another-secret-value"}):
+            self.assertIsNone(verify_session(token))
+
+    def test_credentials_match(self):
+        from web.auth import credentials_match
+
+        self.assertTrue(credentials_match("alice", "s3cret"))
+        self.assertFalse(credentials_match("alice", "wrong"))
+        self.assertFalse(credentials_match("mallory", "s3cret"))
+
+    def test_login_throttle_locks_only_offending_key(self):
+        from web.auth import LoginThrottle
+
+        throttle = LoginThrottle(max_failures=3, lockout_seconds=60, window_seconds=60)
+        for _ in range(3):
+            self.assertFalse(throttle.is_locked("10.0.0.1"))
+            throttle.record_failure("10.0.0.1")
+        self.assertTrue(throttle.is_locked("10.0.0.1"))
+        self.assertFalse(throttle.is_locked("10.0.0.2"))
+        throttle.reset("10.0.0.1")
+        self.assertFalse(throttle.is_locked("10.0.0.1"))
+
+
+class TestRateLimiter(unittest.TestCase):
+    def test_blocks_after_limit_then_recovers(self):
+        from web.ratelimit import SlidingWindowLimiter
+
+        limiter = SlidingWindowLimiter(max_calls=3, period=60)
+        start = 1000.0
+        self.assertTrue(all(limiter.allow("ip", now=start + i) for i in range(3)))
+        self.assertFalse(limiter.allow("ip", now=start + 3))
+        self.assertTrue(limiter.allow("other", now=start + 3))
+        # Lewat jendela waktu, kuota pulih.
+        self.assertTrue(limiter.allow("ip", now=start + 61))
+
+
+class TestTaskStoreHardening(unittest.TestCase):
+    def test_unknown_ids_never_accumulate(self):
+        from web.session import store
+
+        before = len(store._access_counts)
+        for _ in range(200):
+            self.assertIsNone(store.get(uuid.uuid4().hex, check_rate_limit=True))
+        self.assertEqual(len(store._access_counts), before)
+
+    def test_remove_deletes_temp_dir_immediately(self):
+        from web.session import store
+
+        task = store.create()
+        temp_dir = task.temp_dir
+        self.assertTrue(os.path.isdir(temp_dir))
+        store.remove(task.task_id)
+        self.assertIsNone(store.get(task.task_id))
+        self.assertFalse(os.path.isdir(temp_dir))
 
 
 if __name__ == "__main__":

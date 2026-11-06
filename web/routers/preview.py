@@ -1,3 +1,4 @@
+import asyncio
 import logging
 
 import fitz
@@ -6,29 +7,18 @@ from fastapi.responses import Response
 
 from src.core.layout import PageLayout
 from src.core.models import PLACEHOLDER
-from web.dependencies import verify_api_key
+from web.dependencies import require_login
+from web.ratelimit import rate_limit
 from web.security import MAX_SIGNER_NAME_LENGTH
-from web.services import process_signing_request, validate_and_read_pdf
+from web.services import PROCESSING_SEMAPHORE, process_signing_request, validate_and_read_pdf
 
 log = logging.getLogger(__name__)
-router = APIRouter(dependencies=[Depends(verify_api_key)])
+router = APIRouter(dependencies=[Depends(require_login), Depends(rate_limit(20))])
 
 
-@router.post("/api/preview/detect")
-async def detect_placeholders(
-    pdf: UploadFile = File(...),
-    signer_name: str = Form(...),
-):
-    if len(signer_name) > MAX_SIGNER_NAME_LENGTH:
-        raise HTTPException(400, "Nama penandatangan terlalu panjang")
-
-    try:
-        pdf_bytes = validate_and_read_pdf(pdf)
-    except ValueError as exc:
-        raise HTTPException(400, str(exc))
-
+def _detect_pages(pdf_bytes: bytes, signer_name: str) -> tuple[list[dict], int]:
+    """Pembacaan PDF di thread terpisah agar event loop tidak macet."""
     doc = fitz.open(stream=pdf_bytes, filetype="pdf")
-
     pages = []
     try:
         for page_num, page in enumerate(doc.pages(), start=1):
@@ -59,8 +49,26 @@ async def detect_placeholders(
             })
     finally:
         doc.close()
+    return pages, len(pages)
 
-    return {"pages": pages, "total_pages": len(pages)}
+
+@router.post("/api/preview/detect")
+async def detect_placeholders(
+    pdf: UploadFile = File(...),
+    signer_name: str = Form(...),
+):
+    if len(signer_name) > MAX_SIGNER_NAME_LENGTH:
+        raise HTTPException(400, "Nama penandatangan terlalu panjang")
+
+    try:
+        pdf_bytes = await validate_and_read_pdf(pdf)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+
+    async with PROCESSING_SEMAPHORE:
+        pages, total_pages = await asyncio.to_thread(_detect_pages, pdf_bytes, signer_name)
+
+    return {"pages": pages, "total_pages": total_pages}
 
 
 @router.post("/api/preview/confirm")
@@ -72,7 +80,7 @@ async def confirm_and_sign(
     if len(signer_name) > MAX_SIGNER_NAME_LENGTH:
         raise HTTPException(400, "Nama penandatangan terlalu panjang")
 
-    result_bytes, output_filename = process_signing_request(
+    result_bytes, output_filename = await process_signing_request(
         pdf, signature_image, signer_name
     )
 
