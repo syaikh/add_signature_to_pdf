@@ -118,8 +118,11 @@ data class AlignmentBlock(
  * Raw-pixel signature image. Decoding stays outside the engine (Bitmap on
  * Android, BufferedImage in JVM tests) because PDFBox's decode paths need
  * javax.imageio.
+ *
+ * A regular class, not a data class: the ByteArray fields would give
+ * identity `equals`, which is misleading for a value type.
  */
-data class SignatureImage(
+class SignatureImage(
     val width: Int,
     val height: Int,
     val rgb: ByteArray,

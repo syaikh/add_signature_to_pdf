@@ -1,0 +1,19 @@
+{
+ "fixtures": [
+  {
+   "file": "Letter of Acceptance MTs Sains Karimiyya - Majeeda Anna'ma.pdf",
+   "slug": "letter_of_acceptance_mts_sains_karimiyya_majeeda_anna_ma.json",
+   "signer": "Majeeda Anna'ma"
+  },
+  {
+   "file": "Letter of Acceptance MTs Sains Karimiyya - Riski Ibni Syathir.pdf",
+   "slug": "letter_of_acceptance_mts_sains_karimiyya_riski_ibni_syathir.json",
+   "signer": "Riski Ibni Syathir"
+  },
+  {
+   "file": "Pengumuman Hasil Seleksi - Maskuroh Fika Rahayu.pdf",
+   "slug": "pengumuman_hasil_seleksi_maskuroh_fika_rahayu.json",
+   "signer": "Maskuroh Fika Rahayu"
+  }
+ ]
+}

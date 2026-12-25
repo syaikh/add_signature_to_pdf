@@ -125,11 +125,12 @@ longer extractable from any output.
 Output re-verified on the host with PyMuPDF: placeholder gone, blue signature
 pixels present inside the expected rect.
 
-**M1 scaffolding cleanup (done at M2):** `DebugTest.kt` deleted;
-`SpikeActivity` + debug manifest entry + fixture asset (`app/src/debug/`)
-retired — `:app:assembleDebug` verified after removal. `Spike.kt` /
-`ContentSurgery.kt` remain as real `engine` sources (surgery runs inside
-the production pipeline; `SpikeTest` still exercises the low-level path).
+**M1 scaffolding cleanup (done at M2, finished in the post-M2 review):**
+`DebugTest.kt` deleted; `SpikeActivity` + debug manifest entry + fixture
+asset (`app/src/debug/`) retired — `:app:assembleDebug` verified after
+removal. `Spike.kt` / `SpikeTest.kt` were superseded by `Pipeline` and
+deleted in the post-M2 review; `ContentSurgery.kt` remains a real `engine`
+source (surgery runs inside the production pipeline).
 
 ## M2 findings (Dec 2026) — parity PASSED
 
@@ -144,7 +145,56 @@ boundaries, dimensions, alignment, final image rect) at 0.01 pt tolerance,
 plus: placeholder absent from the signed output (surgery), and the signed
 output **renders** with the signature's blue block inside the computed
 image rect. `TransparencyTest` locks the numpy uint8-wrap behaviour
-(probe pixel (235,245,250) → alpha 127). `SpikeTest` (M1) stays green.
+(probe pixel (235,245,250) → alpha 127). `SpikeTest` (M1) stayed green
+until it was retired in the post-M2 review.
+
+### Post-M2 code review fixes (applied before M3)
+
+Review of the M0–M2 commit found one silent-failure bug, crash vectors on
+untrusted PDFs and test/architecture gaps; all fixed, tests green:
+
+- **B1 `/Contents` arrays**: array elements are `COSObject` wrappers after
+  reload — `arr.get(i) as? COSStream` always failed, so every stream was
+  silently skipped (surgery no-op on multi-stream PDFs). Now `getObject(i)`.
+- **B2 byte offsets**: `decode()` returns per-char source-byte spans
+  (`Decoded`), so cuts land on code boundaries when a code maps to several
+  chars (ligatures) or none (`.notdef`) — previously an
+  `IndexOutOfBoundsException` or a partial placeholder surviving.
+- **B3 hex strings**: non-hex chars dropped and odd-length hex zero-padded
+  (spec) instead of `NumberFormatException` on malformed input.
+- **B4 overlapping patches**: `Tj` inside a `TJ` array could emit two
+  overlapping replacements (`check` crash) — `handledStrs` dedupes tokens.
+- **B5 stale font**: a `Tf` whose font lookup misses now leaves the font
+  `null` (fail closed) instead of keeping the previous font.
+- **B6 offset boxes**: drawing and page size now use `page.cropBox`
+  (PyMuPDF page space = crop box top-left, matching PDFBox TextPosition
+  normalization — both verified with probes); previously `mediaBox`
+  assumed an origin-(0,0) page.
+- **A1 public facade**: `Pipeline`, `SignResult`, `PageResult`,
+  `PlaceholderDecision` are public (`:app` could not call `internal`).
+- **A2 dedup**: single `PLACEHOLDER` constant (`Models.kt`);
+  `golden/manifest.json` maps fixture file → slug/signer (no duplicated
+  slug/signer rules in the test); the test reads signature params from the
+  golden instead of hard-coding them.
+- **A3 Spike retired**: `Spike.kt` + `SpikeTest.kt` deleted (copy-pasted
+  helpers, superseded by `Pipeline`).
+- **A4 tests**: `PipelineTest` is parameterized per fixture (first failure
+  no longer hides the rest) and skips *loudly* when `input/` is absent;
+  added `ContentSurgeryTest` (13: parser forms, malformed input,
+  fail-closed fonts, byte-offset cuts) and `MuPdfGrouperTest` (9: synthetic
+  indent/paragraph/bullet/fake-bold/space/hyphen/no-glyph paths).
+- **A5 API hygiene**: `aspectRatio` parameter dropped (derived from
+  `signature`); `SignResult`/`SignatureImage` are regular classes
+  (ByteArray identity `equals` in data classes was misleading); one
+  content stream and one shared image XObject per document instead of per
+  placeholder.
+
+Test count after the review: **27/27 green** (3 parameterized fixture tests
++ 2 TransparencyTest + 13 ContentSurgeryTest + 9 MuPdfGrouperTest).
+
+**Left for M3 (app boundary):** wrap `Pipeline.processPdf` in a sealed
+`SignException` on a background dispatcher (S1); cap input file size and
+page count (S2); revisit stripping input JS/OpenAction at M5 (S4).
 
 **What was ported:** MuPDF device grouping (`fz_add_stext_char_imp` — no
 boxer: `TEXTFLAGS_DICT` lacks `TEXT_SEGMENT`), search (`fz_search_stext_page`

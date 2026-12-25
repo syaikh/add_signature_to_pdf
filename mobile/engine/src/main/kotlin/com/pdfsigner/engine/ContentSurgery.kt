@@ -22,7 +22,8 @@ import java.io.ByteArrayOutputStream
  */
 internal object ContentSurgery {
 
-    const val PLACEHOLDER = "{{SIGNATURE}}"
+    // PLACEHOLDER comes from the package-level constant in Models.kt — a
+    // second copy here could drift from the search side (TextSearch).
 
     private sealed class Tok {
         abstract val start: Int
@@ -66,12 +67,16 @@ internal object ContentSurgery {
         val resources = page.resources
         var currentFont: PDFont? = null
         val replacements = mutableListOf<Replacement>()
+        val handledStrs = HashSet<Int>() // Str token indexes already patched
 
         for ((i, tok) in tokens.withIndex()) {
             if (tok !is Tok.Op) continue
             when (tok.name) {
                 "Tf" -> {
                     // Operands: `/F3 11.04 Tf` → find the last name token.
+                    // Any miss leaves the font null — never keep a stale one:
+                    // decoding with the wrong font can mis-cut innocent text.
+                    currentFont = null
                     for (j in i - 1 downTo maxOf(0, i - 4)) {
                         val t = tokens.getOrNull(j) ?: break
                         if (t is Tok.Other && content[t.start] == '/'.code.toByte()) {
@@ -87,8 +92,12 @@ internal object ContentSurgery {
                     }
                 }
                 "Tj", "'", "\"" -> {
-                    val strTok = tokens.getOrNull(i - 1) as? Tok.Str ?: continue
-                    handleSingleString(strTok, tok, currentFont, replacements)
+                    val idx = i - 1
+                    val strTok = tokens.getOrNull(idx) as? Tok.Str ?: continue
+                    if (idx in handledStrs) continue
+                    if (handleSingleString(strTok, tok, currentFont, replacements)) {
+                        handledStrs += idx
+                    }
                 }
                 "TJ" -> {
                     // The Arr token sits at the `[` position; the token right
@@ -101,7 +110,7 @@ internal object ContentSurgery {
                         else -> -1
                     }
                     val arrTok = tokens.getOrNull(arrIdx) as? Tok.Arr ?: continue
-                    handleArray(arrTok, tokens, currentFont, replacements)
+                    handleArray(arrTok, tokens, currentFont, replacements, handledStrs)
                 }
             }
         }
@@ -124,10 +133,19 @@ internal object ContentSurgery {
 
     private fun codeWidth(font: PDFont?): Int = if (font is PDType0Font) 2 else 1
 
-    private fun decode(bytes: ByteArray, font: PDFont?): String {
-        if (font == null) return ""
+    /**
+     * Decoded text plus the source-byte span of each character. One code can
+     * map to several characters (ligatures) or none (unmapped), so char
+     * indexes and byte offsets differ — cuts must land on code boundaries.
+     */
+    private class Decoded(val text: String, val charStart: IntArray, val charEnd: IntArray)
+
+    private fun decode(bytes: ByteArray, font: PDFont?): Decoded {
+        if (font == null) return Decoded("", IntArray(0), IntArray(0))
         val step = codeWidth(font)
         val sb = StringBuilder(bytes.size / step)
+        val starts = mutableListOf<Int>()
+        val ends = mutableListOf<Int>()
         var i = 0
         while (i + step <= bytes.size) {
             val code = if (step == 2) {
@@ -135,25 +153,34 @@ internal object ContentSurgery {
             } else {
                 bytes[i].toInt() and 0xFF
             }
-            sb.append(font.toUnicode(code) ?: "")
+            val mapped = font.toUnicode(code)
+            if (mapped != null && mapped.isNotEmpty()) {
+                for (k in mapped.indices) {
+                    starts += i
+                    ends += i + step
+                }
+                sb.append(mapped)
+            }
             i += step
         }
-        return sb.toString()
+        return Decoded(sb.toString(), starts.toIntArray(), ends.toIntArray())
     }
 
+    /** Returns true when a replacement was emitted (caller marks the token). */
     private fun handleSingleString(
         strTok: Tok.Str,
         opTok: Tok.Op,
         font: PDFont?,
         out: MutableList<Replacement>,
-    ) {
-        val text = decode(strTok.bytes, font)
-        val idx = text.indexOf(PLACEHOLDER)
-        if (idx < 0) return
+    ): Boolean {
+        val d = decode(strTok.bytes, font)
+        val idx = d.text.indexOf(PLACEHOLDER)
+        if (idx < 0) return false
         val end = idx + PLACEHOLDER.length
-        val step = codeWidth(font)
-        val before = strTok.bytes.copyOfRange(0, idx * step)
-        val after = strTok.bytes.copyOfRange(end * step, strTok.bytes.size)
+        val cutStart = d.charStart[idx]
+        val cutEnd = d.charEnd[end - 1]
+        val before = strTok.bytes.copyOfRange(0, cutStart)
+        val after = strTok.bytes.copyOfRange(cutEnd, strTok.bytes.size)
 
         if (before.isEmpty() && after.isEmpty()) {
             out += Replacement(strTok.start, strTok.end, emptyString(strTok.isHex))
@@ -166,6 +193,7 @@ internal object ContentSurgery {
                 "] TJ".toByteArray(Charsets.US_ASCII)
             out += Replacement(strTok.start, opTok.end, repl)
         }
+        return true
     }
 
     private fun handleArray(
@@ -173,29 +201,32 @@ internal object ContentSurgery {
         tokens: List<Tok>,
         font: PDFont?,
         out: MutableList<Replacement>,
+        handled: MutableSet<Int>,
     ) {
-        data class Elem(val tok: Tok.Str, val charStart: Int, val charEnd: Int)
+        data class Elem(val tokIdx: Int, val tok: Tok.Str, val charStart: Int, val charEnd: Int, val d: Decoded)
 
         val elems = mutableListOf<Elem>()
         val sb = StringBuilder()
         for (idx in arrTok.elements) {
             val t = tokens.getOrNull(idx) as? Tok.Str ?: continue
-            val text = decode(t.bytes, font)
-            elems += Elem(t, sb.length, sb.length + text.length)
-            sb.append(text)
+            val d = decode(t.bytes, font)
+            elems += Elem(idx, t, sb.length, sb.length + d.text.length, d)
+            sb.append(d.text)
         }
         val text = sb.toString()
         val phStart = text.indexOf(PLACEHOLDER)
         if (phStart < 0) return
         val phEnd = phStart + PLACEHOLDER.length
-        val step = codeWidth(font)
 
         for (e in elems) {
+            if (e.tokIdx in handled) continue // already patched by a nested op
             val s = maxOf(phStart, e.charStart)
             val en = minOf(phEnd, e.charEnd)
             if (s >= en) continue // element lies outside the placeholder
-            val bs = (s - e.charStart) * step
-            val be = (en - e.charStart) * step
+            val ls = s - e.charStart            // local char index (inclusive)
+            val le = en - e.charStart - 1        // local char index (inclusive)
+            val bs = e.d.charStart[ls]
+            val be = e.d.charEnd[le]
             val bytes = e.tok.bytes
             val before = bytes.copyOfRange(0, bs)
             val after = bytes.copyOfRange(be, bytes.size)
@@ -207,6 +238,7 @@ internal object ContentSurgery {
                     strOf(before, e.tok.isHex) + strOf(after, e.tok.isHex),
                 )
             }
+            handled += e.tokIdx
         }
     }
 
@@ -260,10 +292,17 @@ internal object ContentSurgery {
                         val start = i
                         var j = i + 1
                         while (j < n && content[j] != '>'.code.toByte()) j++
+                        // Spec: whitespace is ignored, a missing final digit
+                        // means 0. Stray characters are dropped too — parsing
+                        // must never throw on malformed input (B3).
                         val hex = String(content, start + 1, maxOf(0, j - start - 1), Charsets.US_ASCII)
-                            .filter { !it.isWhitespace() }
-                        val bytes = hex.chunked(2).filter { it.length == 2 }
-                            .map { it.toInt(16).toByte() }.toByteArray()
+                            .filter { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }
+                        val bytes = if (hex.isEmpty()) {
+                            ByteArray(0)
+                        } else {
+                            val padded = if (hex.length % 2 == 1) hex + "0" else hex
+                            padded.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
+                        }
                         toks += Tok.Str(start, minOf(j + 1, n), bytes, isHex = true)
                         i = j + 1
                     }

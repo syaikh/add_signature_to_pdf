@@ -16,7 +16,7 @@ import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 
 /** One placeholder's full decision chain (mirrors dump_golden.py fields). */
-internal data class PlaceholderDecision(
+data class PlaceholderDecision(
     val ph: PdfRect,
     val spaceAbove: PdfRect?,
     val spaceBelow: PdfRect?,
@@ -32,7 +32,7 @@ internal data class PlaceholderDecision(
 )
 
 /** Everything the parity test inspects for one page that has placeholders. */
-internal data class PageResult(
+data class PageResult(
     val page: Int,                       // 1-based, like dump_golden
     val pageSize: Pair<Float, Float>,
     val placeholderRects: List<PdfRect>,
@@ -41,7 +41,12 @@ internal data class PageResult(
     val decisions: List<PlaceholderDecision>,
 )
 
-internal data class SignResult(
+/**
+ * Output of [Pipeline.processPdf]. A regular class, not a data class:
+ * [outputPdf] is a ByteArray, whose `equals` is identity — a data class
+ * would advertise value equality it cannot provide.
+ */
+class SignResult(
     val outputPdf: ByteArray,
     val pages: List<PageResult>,
 )
@@ -61,15 +66,15 @@ internal data class SignResult(
  * Python pipeline (which collects `placeholder_rects`/`layout`/`name_rects`
  * before its redaction loop).
  */
-internal object Pipeline {
+object Pipeline {
 
     fun processPdf(
         pdfBytes: ByteArray,
         signerName: String,
         signature: SignatureImage,
-        aspectRatio: Float,
     ): SignResult {
         val pageResults = mutableListOf<PageResult>()
+        var signatureXObject: PDImageXObject? = null // one per document
         Loader.loadPDF(pdfBytes).use { doc ->
             for (pageIndex in 0 until doc.numberOfPages) {
                 val page = doc.getPage(pageIndex)
@@ -117,7 +122,7 @@ internal object Pipeline {
                     }
 
                     val (imgWidth, imgHeight) = Dimensions.computeImgDimensions(
-                        ph, spaceRect, aspectRatio, upperBoundary, lowerBoundary,
+                        ph, spaceRect, signature.aspectRatio, upperBoundary, lowerBoundary,
                     )
                     val alignment = layout.getAlignmentBlock(ph)
                     val imageRect = Position.computeSignaturePosition(
@@ -129,14 +134,20 @@ internal object Pipeline {
                         upperBoundary, lowerBoundary, imgWidth, imgHeight,
                         alignment, imageRect,
                     )
+                }
 
-                    // --- mutation (writer.py): fill + image -------------
-                    writeSignature(doc, page, ph, imageRect, signature)
+                // --- mutation (writer.py): fill + image -------------
+                // One appended content stream and one shared image XObject
+                // for the whole document (was: one of each per placeholder).
+                if (decisions.isNotEmpty()) {
+                    val img = signatureXObject
+                        ?: makeImageXObject(doc, signature).also { signatureXObject = it }
+                    writeSignatures(doc, page, decisions, img)
                 }
 
                 pageResults += PageResult(
                     page = pageIndex + 1,
-                    pageSize = page.mediaBox.width to page.mediaBox.height,
+                    pageSize = page.cropBox.width to page.cropBox.height,
                     placeholderRects = phRects,
                     nameRects = nameRects,
                     blocks = layout.blocks,
@@ -150,29 +161,41 @@ internal object Pipeline {
         }
     }
 
-    /** White-fill the placeholder region, then draw the signature at [imageRect]. */
-    private fun writeSignature(
+    /**
+     * White-fill every placeholder region and draw its signature — a single
+     * appended content stream for the page.
+     *
+     * Page space is PyMuPDF's `page.rect`: origin at the crop box top-left,
+     * y pointing down. PDFBox's TextPosition normalizes identically (both
+     * verified against offset-mediabox/cropbox probes), so raw PDF
+     * coordinates are `cropBox`-relative — using `mediaBox` here would shift
+     * the fill/image by the box origin on offset pages.
+     */
+    private fun writeSignatures(
         doc: PDDocument,
         page: PDPage,
-        ph: PdfRect,
-        imageRect: PdfRect,
-        signature: SignatureImage,
+        decisions: List<PlaceholderDecision>,
+        img: PDImageXObject,
     ) {
-        val top = page.mediaBox.height // top-down y → PDF y (origin-0 pages)
+        val box = page.cropBox
         PDPageContentStream(
             doc, page, PDPageContentStream.AppendMode.APPEND, true, true,
         ).use { cs ->
-            // redaction fill parity: white rectangle over the placeholder
-            cs.setNonStrokingColor(1f, 1f, 1f)
-            cs.addRect(ph.x0, top - ph.y1, ph.width, ph.height)
-            cs.fill()
+            for (d in decisions) {
+                // redaction fill parity: white rectangle over the placeholder
+                cs.setNonStrokingColor(1f, 1f, 1f)
+                cs.addRect(
+                    box.lowerLeftX + d.ph.x0, box.upperRightY - d.ph.y1,
+                    d.ph.width, d.ph.height,
+                )
+                cs.fill()
 
-            val img = makeImageXObject(doc, signature)
-            cs.drawImage(
-                img,
-                imageRect.x0, top - imageRect.y1,
-                imageRect.width, imageRect.height,
-            )
+                cs.drawImage(
+                    img,
+                    box.lowerLeftX + d.imageRect.x0, box.upperRightY - d.imageRect.y1,
+                    d.imageRect.width, d.imageRect.height,
+                )
+            }
         }
     }
 
@@ -186,7 +209,9 @@ internal object Pipeline {
 
     /**
      * Decoded (decompressed) content of a page — concatenated when /Contents
-     * is an array (same helper the M1 spike used).
+     * is an array. Array elements arrive as `COSObject` wrappers after a
+     * reload, so they must be resolved with `getObject(i)`; the raw `get(i)`
+     * returns the wrapper and every stream would be silently skipped.
      */
     private fun readPageContents(page: PDPage): ByteArray? {
         val item = page.cosObject.getDictionaryObject(COSName.CONTENTS) ?: return null
@@ -195,7 +220,7 @@ internal object Pipeline {
             is COSArray -> {
                 val out = ByteArrayOutputStream()
                 for (i in 0 until item.size()) {
-                    val s = item.get(i) as? COSStream ?: continue
+                    val s = item.getObject(i) as? COSStream ?: continue
                     s.createInputStream().use { it.copyTo(out) }
                 }
                 out.toByteArray()

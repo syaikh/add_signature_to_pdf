@@ -247,14 +247,23 @@ def main() -> None:
     if not fixtures:
         sys.exit("no fixtures in input/")
 
+    # file → {slug, signer} lookup so the Kotlin test doesn't reimplement
+    # slug()/signer_from_filename() (the rules lived in two places).
+    manifest = {"fixtures": []}
     for pdf in fixtures:
         signer = signer_from_filename(pdf)
         golden = dump_pdf(pdf, signer)
         out_path = OUT_DIR / golden["slug"]
         out_path.write_text(json.dumps(golden, indent=1), encoding="utf-8")
+        manifest["fixtures"].append(
+            {"file": pdf.name, "slug": golden["slug"], "signer": signer})
         n_ph = sum(len(p["placeholders"]) for p in golden["pages"])
         print(f"wrote {out_path.name}: {len(golden['pages'])} page(s), "
               f"{n_ph} placeholder decision(s), signer={signer!r}")
+
+    (OUT_DIR / "manifest.json").write_text(
+        json.dumps(manifest, indent=1), encoding="utf-8")
+    print(f"wrote manifest.json ({len(manifest['fixtures'])} fixtures)")
 
     tp = transparency_golden()
     (OUT_DIR / "transparency.json").write_text(
