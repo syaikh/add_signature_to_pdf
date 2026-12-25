@@ -74,7 +74,7 @@ Unused on mobile: `cli/`, `web/` (auth, ratelimit, session), `deploy/`.
 | **M0** ✅ | Toolchain: Android SDK, Gradle, empty Compose app running on emulator/device | 0.5–1 day |
 | **M1** ✅ | **PDFBox-on-Android spike (de-risk gate)** — see M1 findings below. | 1–2 days |
 | **M2** ✅ | Engine port + parity unit tests mirroring `test_main.py`, fixtures from `input/` — see M2 findings below | 2–3 days |
-| **M3** | Compose UI: pick → signature → name → sign → save/share | 3–5 days |
+| **M3** ✅ | Compose UI: pick → signature → name → sign → save/share — see M3 findings below | 3–5 days |
 | **M4** | Preview overlays + multi-file batch with progress and ZIP export | 2–3 days |
 | **M5** | Polish: stored signature, error states, icon/splash, OSS-license notice, README section | 1–2 days |
 
@@ -192,9 +192,9 @@ untrusted PDFs and test/architecture gaps; all fixed, tests green:
 Test count after the review: **27/27 green** (3 parameterized fixture tests
 + 2 TransparencyTest + 13 ContentSurgeryTest + 9 MuPdfGrouperTest).
 
-**Left for M3 (app boundary):** wrap `Pipeline.processPdf` in a sealed
-`SignException` on a background dispatcher (S1); cap input file size and
-page count (S2); revisit stripping input JS/OpenAction at M5 (S4).
+**Left for M3 (app boundary) — done in M3:** sealed `SignException` +
+`SignLimits` and background-dispatcher execution (S1); input file-size cap
+and page-count cap (S2). Still open: strip input JS/OpenAction at M5 (S4).
 
 **What was ported:** MuPDF device grouping (`fz_add_stext_char_imp` — no
 boxer: `TEXTFLAGS_DICT` lacks `TEXT_SEGMENT`), search (`fz_search_stext_page`
@@ -213,6 +213,76 @@ emits glyphs in content-stream order with FontDescriptor ascent/descent
 - `AlignmentBlock` field order must mirror the Python dataclass
   `(align, block_x0, block_x1, block_y0, block_y1)` — a positional-call
   slip here silently swapped x1/y0 and failed parity.
+
+## M3 findings (Dec 2026) — single-file flow PASSED on device
+
+**Gate result:** end-to-end on the API 36 emulator (`-gpu guest`): install
+debug APK → push the Majeeda fixture + `hulya_signature.png` to Downloads →
+pick PDF via SAF → pick signature via Photo Picker (transparency preview
+over a checkerboard) → type the signer name → **Sign PDF** → result card
+"Signed · 1 placeholder filled on 1 page." → **Save copy** via SAF →
+`CreateDocument("application/pdf")` suggested `Majeeda_Letter_signed.pdf`
+in Downloads. Pulled the saved file and verified on the host with PyMuPDF
+against the real Python pipeline (`make_transparent_from_bytes` +
+`process_pdf`): placeholder absent, embedded 283×216 image with 11-level
+SMask, identical image rect, rendered diff confined to the signature region
+(0.11% anti-aliased edge pixels, max channel delta 65, visually identical).
+**Share** opened the system chooser ("Sharing 1 file / Majeeda_Letter_signed.pdf")
+from a FileProvider cache URI with no `FileUriExposed`; **Take photo**
+launched the camera app with the FileProvider capture URI; a PDF without a
+placeholder showed the "No placeholder found" warning and offered no
+save/share actions. Reset keeps the signature + name for the next PDF.
+
+**Engine boundary safety (S1/S2):**
+- `SignException` sealed class — `NotAPdf`, `TooLarge`, `TooManyPages`,
+  `InvalidSignerName`, `Corrupt`, `EngineFailure` — plus `SignLimits`
+  (`DEFAULT`: 50 MiB input, 200 pages, 200 signer-name chars).
+- `Pipeline.processPdf(..., limits)` validates size, exact `%PDF-` header
+  and name length before loading, maps parse/password failures to `Corrupt`,
+  checks page count before processing and wraps the rest as `EngineFailure`.
+- `SignatureImage.fromArgbPixels` computes the server's white→alpha
+  (threshold 240, softness 10, uint8-wrap parity) on device from decoded
+  bitmaps (source alpha ignored, matching PIL `convert("RGBA")`).
+- New engine tests: `PipelineInputTest` (6) + `SignatureImageTest` (5).
+
+**App (M3):**
+- `MainActivity` → `ui/SignRoute`: Material 3 light/dark theme, edge-to-edge.
+- `sign/SignViewModel` (AndroidViewModel + StateFlow): IO dispatcher for
+  decode/sign/save/share; persistable read permission on the picked PDF;
+  picker metadata + header pre-check; streamed read with a hard 50 MiB cap
+  before calling the engine; one-shot `shareUri`/`toast` events.
+- `sign/SignatureLoader`: bounds pass, 50 MP cap, `inSampleSize` downscale to
+  ≤1200 px edge, ARGB → `SignatureImage` + transparent preview bitmap.
+- `sign/InputRules`: pure JVM mirror of `web/security.py` filename rules
+  (`sanitize_filename` + `secure_filename_for_download`), size formatting,
+  exhaustive `SignException` → user-facing messages.
+- UI: three step cards (PDF picker `OpenDocument("application/pdf")`,
+  signature gallery `PickVisualMedia` + camera `TakePicture`, signer name
+  limited to 200 chars and non-blank), busy/progress state, result card
+  ("Signed" or "No placeholder found"), Save copy, Share, dismissible error
+  banner, snackbar. Manifest: FileProvider (`${applicationId}.fileprovider`,
+  cache paths `captures/` + `share/`), **no permissions** (no INTERNET, no
+  CAMERA needed for `TakePicture`).
+- App unit tests: `InputRulesTest` (3: filename parity against real Python
+  outputs, size formatting, failure messages). **Total JVM tests: 41**
+  (38 engine + 3 app). `./gradlew build` green (debug/release APKs, lint,
+  all tests).
+
+**Traps hit & resolved:**
+- Emulator cold boot with `-gpu guest` restarted `system_server` once while
+  settling; `/sdcard` was briefly inaccessible. Wait for boot to settle
+  (and `ls /sdcard/Download` to work) before pushing files. Launcher/System
+  UI/IntentResolver ANR dialogs appear under software GPU emulation; dismissing
+  them with Wait/Close app lets automation proceed.
+- `adb shell input text` dropped/mangled characters (including apostrophe)
+  on the slow emulator; use one-character `input text` calls and keyevent 75
+  for `'`.
+- APK install was fine but `content call ... scan_file` initially failed
+  before the media provider settled; retry after storage is mounted.
+
+**Left for M4/M5:** `PdfRenderer` preview overlays + batch/ZIP with progress,
+stored signature (`EncryptedSharedPreferences`), strip input JS/OpenAction
+(S4), icon/splash, OSS-license notice, README section.
 
 ## Key risks & mitigations
 

@@ -129,4 +129,34 @@ class SignatureImage(
     val alpha: ByteArray? = null,
 ) {
     val aspectRatio: Float get() = width.toFloat() / height.toFloat()
+
+    companion object {
+        /**
+         * Builds a signature from Android-style ARGB pixels: RGB is kept
+         * as-is and alpha is computed from the RGB channels (white →
+         * transparent), ignoring any source alpha — exactly like the
+         * server's `Image.convert("RGBA")` + `make_transparent`. Uses
+         * [Transparency] so the fade-zone wrap stays parity-locked.
+         */
+        fun fromArgbPixels(
+            argb: IntArray,
+            width: Int,
+            height: Int,
+            whiteThreshold: Int = 240,
+            alphaSoftness: Int = 10,
+        ): SignatureImage {
+            require(width > 0 && height > 0) { "image must not be empty" }
+            require(argb.size == width * height) { "pixel count mismatch" }
+            val n = width * height
+            val rgb = ByteArray(n * 3)
+            for (i in 0 until n) {
+                val p = argb[i]
+                rgb[i * 3] = (p shr 16).toByte()
+                rgb[i * 3 + 1] = (p shr 8).toByte()
+                rgb[i * 3 + 2] = p.toByte()
+            }
+            val alpha = Transparency.alphaOf(rgb, width, height, whiteThreshold, alphaSoftness)
+            return SignatureImage(width, height, rgb, alpha)
+        }
+    }
 }

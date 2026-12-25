@@ -68,97 +68,142 @@ class SignResult(
  */
 object Pipeline {
 
+    /**
+     * Sign every `{{SIGNATURE}}` placeholder in [pdfBytes].
+     *
+     * Input is untrusted: size, PDF header and signer-name length are
+     * checked up front, and the page count is capped before any page work
+     * ([SignLimits]). Every failure is reported as a [SignException] so the
+     * app can show a specific message (review S1/S2).
+     */
     fun processPdf(
         pdfBytes: ByteArray,
+        signerName: String,
+        signature: SignatureImage,
+        limits: SignLimits = SignLimits.DEFAULT,
+    ): SignResult {
+        if (pdfBytes.size.toLong() > limits.maxInputBytes) {
+            throw SignException.TooLarge(pdfBytes.size.toLong(), limits.maxInputBytes)
+        }
+        if (!hasPdfHeader(pdfBytes)) throw SignException.NotAPdf()
+        if (signerName.length > limits.maxSignerNameChars) {
+            throw SignException.InvalidSignerName(signerName.length, limits.maxSignerNameChars)
+        }
+        val doc = try {
+            Loader.loadPDF(pdfBytes)
+        } catch (e: Exception) {
+            throw SignException.Corrupt(e)
+        }
+        return try {
+            doc.use {
+                if (doc.numberOfPages > limits.maxPages) {
+                    throw SignException.TooManyPages(doc.numberOfPages, limits.maxPages)
+                }
+                processDocument(doc, signerName, signature)
+            }
+        } catch (e: SignException) {
+            throw e
+        } catch (e: Exception) {
+            throw SignException.EngineFailure(e)
+        }
+    }
+
+    /** Server parity: `validate_pdf_header` requires an exact `%PDF-` prefix. */
+    private fun hasPdfHeader(bytes: ByteArray): Boolean =
+        bytes.size >= 5 &&
+            bytes[0] == '%'.code.toByte() && bytes[1] == 'P'.code.toByte() &&
+            bytes[2] == 'D'.code.toByte() && bytes[3] == 'F'.code.toByte() &&
+            bytes[4] == '-'.code.toByte()
+
+    private fun processDocument(
+        doc: PDDocument,
         signerName: String,
         signature: SignatureImage,
     ): SignResult {
         val pageResults = mutableListOf<PageResult>()
         var signatureXObject: PDImageXObject? = null // one per document
-        Loader.loadPDF(pdfBytes).use { doc ->
-            for (pageIndex in 0 until doc.numberOfPages) {
-                val page = doc.getPage(pageIndex)
+        for (pageIndex in 0 until doc.numberOfPages) {
+            val page = doc.getPage(pageIndex)
 
-                val extractor = StreamOrderExtractor()
-                extractor.processPage(page)
-                val blocks = MuPdfGrouper.group(extractor.chars)
+            val extractor = StreamOrderExtractor()
+            extractor.processPage(page)
+            val blocks = MuPdfGrouper.group(extractor.chars)
 
-                val phRects = TextSearch.search(blocks, PLACEHOLDER)
-                if (phRects.isEmpty()) continue
+            val phRects = TextSearch.search(blocks, PLACEHOLDER)
+            if (phRects.isEmpty()) continue
 
-                val layout = PageLayout.fromRaw(blocks)
-                val nameRects = TextSearch.search(blocks, signerName)
-                val allTextRects = layout.blocks.flatMap { b -> b.lines.map { it.rect } }
+            val layout = PageLayout.fromRaw(blocks)
+            val nameRects = TextSearch.search(blocks, signerName)
+            val allTextRects = layout.blocks.flatMap { b -> b.lines.map { it.rect } }
 
-                // Content-stream surgery removes every placeholder glyph on
-                // the page — before any of our content is appended
-                // (setContents replaces the whole /Contents array).
-                stripPlaceholders(doc, page)
+            // Content-stream surgery removes every placeholder glyph on
+            // the page — before any of our content is appended
+            // (setContents replaces the whole /Contents array).
+            stripPlaceholders(doc, page)
 
-                val decisions = mutableListOf<PlaceholderDecision>()
-                for (ph in phRects) {
-                    val spaceAbove = SpaceFinder.findSpaceAbovePlaceholder(ph, allTextRects)
-                    val spaceBelow = SpaceFinder.findSpaceBelowPlaceholder(ph, allTextRects)
-                    val nameRect = SpaceFinder.findNearestRectBelow(ph, nameRects)
-                    val textAboveRect = SpaceFinder.findNearestRectAbove(ph, allTextRects)
+            val decisions = mutableListOf<PlaceholderDecision>()
+            for (ph in phRects) {
+                val spaceAbove = SpaceFinder.findSpaceAbovePlaceholder(ph, allTextRects)
+                val spaceBelow = SpaceFinder.findSpaceBelowPlaceholder(ph, allTextRects)
+                val nameRect = SpaceFinder.findNearestRectBelow(ph, nameRects)
+                val textAboveRect = SpaceFinder.findNearestRectAbove(ph, allTextRects)
 
-                    val spaceRect: PdfRect? = when {
-                        spaceAbove != null && spaceBelow != null ->
-                            if (spaceBelow.height > spaceAbove.height) spaceBelow else spaceAbove
-                        spaceBelow != null -> spaceBelow
-                        spaceAbove != null -> spaceAbove
-                        else -> null
-                    }
-
-                    var upperBoundary: Float? = null
-                    var lowerBoundary: Float? = null
-                    if (spaceRect != null) {
-                        upperBoundary = textAboveRect?.y1 ?: spaceRect.y0
-                        lowerBoundary = if (spaceRect.y0 >= ph.y1) {
-                            nameRect?.y0 ?: spaceRect.y1
-                        } else {
-                            nameRect?.y0 ?: ph.y0
-                        }
-                    }
-
-                    val (imgWidth, imgHeight) = Dimensions.computeImgDimensions(
-                        ph, spaceRect, signature.aspectRatio, upperBoundary, lowerBoundary,
-                    )
-                    val alignment = layout.getAlignmentBlock(ph)
-                    val imageRect = Position.computeSignaturePosition(
-                        ph, spaceRect, alignment, imgWidth, imgHeight,
-                        nameRect, upperBoundary, lowerBoundary,
-                    )
-                    decisions += PlaceholderDecision(
-                        ph, spaceAbove, spaceBelow, nameRect, textAboveRect, spaceRect,
-                        upperBoundary, lowerBoundary, imgWidth, imgHeight,
-                        alignment, imageRect,
-                    )
+                val spaceRect: PdfRect? = when {
+                    spaceAbove != null && spaceBelow != null ->
+                        if (spaceBelow.height > spaceAbove.height) spaceBelow else spaceAbove
+                    spaceBelow != null -> spaceBelow
+                    spaceAbove != null -> spaceAbove
+                    else -> null
                 }
 
-                // --- mutation (writer.py): fill + image -------------
-                // One appended content stream and one shared image XObject
-                // for the whole document (was: one of each per placeholder).
-                if (decisions.isNotEmpty()) {
-                    val img = signatureXObject
-                        ?: makeImageXObject(doc, signature).also { signatureXObject = it }
-                    writeSignatures(doc, page, decisions, img)
+                var upperBoundary: Float? = null
+                var lowerBoundary: Float? = null
+                if (spaceRect != null) {
+                    upperBoundary = textAboveRect?.y1 ?: spaceRect.y0
+                    lowerBoundary = if (spaceRect.y0 >= ph.y1) {
+                        nameRect?.y0 ?: spaceRect.y1
+                    } else {
+                        nameRect?.y0 ?: ph.y0
+                    }
                 }
 
-                pageResults += PageResult(
-                    page = pageIndex + 1,
-                    pageSize = page.cropBox.width to page.cropBox.height,
-                    placeholderRects = phRects,
-                    nameRects = nameRects,
-                    blocks = layout.blocks,
-                    decisions = decisions,
+                val (imgWidth, imgHeight) = Dimensions.computeImgDimensions(
+                    ph, spaceRect, signature.aspectRatio, upperBoundary, lowerBoundary,
+                )
+                val alignment = layout.getAlignmentBlock(ph)
+                val imageRect = Position.computeSignaturePosition(
+                    ph, spaceRect, alignment, imgWidth, imgHeight,
+                    nameRect, upperBoundary, lowerBoundary,
+                )
+                decisions += PlaceholderDecision(
+                    ph, spaceAbove, spaceBelow, nameRect, textAboveRect, spaceRect,
+                    upperBoundary, lowerBoundary, imgWidth, imgHeight,
+                    alignment, imageRect,
                 )
             }
 
-            val out = ByteArrayOutputStream()
-            doc.save(out)
-            return SignResult(out.toByteArray(), pageResults)
+            // --- mutation (writer.py): fill + image -------------
+            // One appended content stream and one shared image XObject
+            // for the whole document (was: one of each per placeholder).
+            if (decisions.isNotEmpty()) {
+                val img = signatureXObject
+                    ?: makeImageXObject(doc, signature).also { signatureXObject = it }
+                writeSignatures(doc, page, decisions, img)
+            }
+
+            pageResults += PageResult(
+                page = pageIndex + 1,
+                pageSize = page.cropBox.width to page.cropBox.height,
+                placeholderRects = phRects,
+                nameRects = nameRects,
+                blocks = layout.blocks,
+                decisions = decisions,
+            )
         }
+
+        val out = ByteArrayOutputStream()
+        doc.save(out)
+        return SignResult(out.toByteArray(), pageResults)
     }
 
     /**
