@@ -23,3 +23,6 @@ mobile/local.properties
 *.apk
 *.aab
 
+
+# OpenCode generated search index
+.opencode/index
