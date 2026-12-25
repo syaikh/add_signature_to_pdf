@@ -15,3 +15,11 @@ frontend/dist/
 dist/
 build/
 
+# Android (mobile/)
+.gradle/
+local.properties
+mobile/.gradle/
+mobile/local.properties
+*.apk
+*.aab
+

@@ -1,0 +1,64 @@
+plugins {
+    alias(libs.plugins.android.application)
+    alias(libs.plugins.kotlin.compose)
+}
+
+android {
+    namespace = "com.pdfsigner.app"
+    compileSdk {
+        version = release(37) {
+            minorApiLevel = 1
+        }
+    }
+
+    defaultConfig {
+        applicationId = "com.pdfsigner.app"
+        // 26 (not 24): pdfbox-io 3.0.8 uses MethodHandle.invoke, which D8 only
+        // dexes for API 26+. No PDFBox version fixes this (3.0.8 is latest).
+        minSdk = 26
+        versionCode = 1
+        versionName = "0.1.0"
+    }
+
+    buildTypes {
+        release {
+            isMinifyEnabled = false
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+
+    buildFeatures {
+        compose = true
+    }
+
+    packaging {
+        resources {
+            // PDFBox jars each ship these; duplicates fail the merge.
+            excludes += setOf(
+                "META-INF/DEPENDENCIES",
+                "META-INF/LICENSE*",
+                "META-INF/NOTICE*",
+                "META-INF/ASL2.0",
+            )
+        }
+    }
+}
+
+dependencies {
+    implementation(platform(libs.androidx.compose.bom))
+    implementation(project(":engine"))
+    // java.awt/javax.imageio replacements: Android ships almost no AWT, but
+    // PDFBox references java.awt.geom/image on its normal code paths.
+    // See awt-stubs/build.gradle.kts for the class-loading rationale.
+    implementation(project(":awt-stubs"))
+    implementation(libs.androidx.core.ktx)
+    implementation(libs.androidx.activity.compose)
+    implementation(libs.androidx.compose.ui)
+    implementation(libs.androidx.compose.ui.tooling.preview)
+    implementation(libs.androidx.compose.material3)
+    testImplementation(libs.junit)
+}
