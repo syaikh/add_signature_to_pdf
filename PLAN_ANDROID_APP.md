@@ -51,7 +51,7 @@ touches Android APIs.
 | `src/core/transparency.py` (NumPy white→alpha) | `Bitmap.getPixels`/`setPixels` loop — same threshold/softness algorithm | easy |
 | `src/processing/pipeline.py` `process_pdf(bytes→bytes)` | same flow over `PDDocument.load(bytes)` | easy |
 | `src/processing/batch.py` (folder-based) | replaced by in-app multi-file flow + ZIP via `java.util.zip` | n/a |
-| Preview API (`web/routers/preview.py`) | engine exposes `detectPlaceholders()`; pages rendered with built-in `android.graphics.pdf.PdfRenderer` (zero extra deps) | easy |
+| Preview API (`web/routers/preview.py`) | engine exposes `Pipeline.analyzePdf()` (dry-run decision chain, no mutation); pages rendered with built-in `android.graphics.pdf.PdfRenderer` (zero extra deps) | easy |
 
 Unused on mobile: `cli/`, `web/` (auth, ratelimit, session), `deploy/`.
 
@@ -75,7 +75,7 @@ Unused on mobile: `cli/`, `web/` (auth, ratelimit, session), `deploy/`.
 | **M1** ✅ | **PDFBox-on-Android spike (de-risk gate)** — see M1 findings below. | 1–2 days |
 | **M2** ✅ | Engine port + parity unit tests mirroring `test_main.py`, fixtures from `input/` — see M2 findings below | 2–3 days |
 | **M3** ✅ | Compose UI: pick → signature → name → sign → save/share — see M3 findings below | 3–5 days |
-| **M4** | Preview overlays + multi-file batch with progress and ZIP export | 2–3 days |
+| **M4** ✅ | Preview overlays + multi-file batch with progress and ZIP export — see M4 findings below | 2–3 days |
 | **M5** | Polish: stored signature, error states, icon/splash, OSS-license notice, README section | 1–2 days |
 
 ## M1 findings (Dec 2026) — spike PASSED on device
@@ -280,9 +280,96 @@ save/share actions. Reset keeps the signature + name for the next PDF.
 - APK install was fine but `content call ... scan_file` initially failed
   before the media provider settled; retry after storage is mounted.
 
-**Left for M4/M5:** `PdfRenderer` preview overlays + batch/ZIP with progress,
-stored signature (`EncryptedSharedPreferences`), strip input JS/OpenAction
-(S4), icon/splash, OSS-license notice, README section.
+## M4 findings (Dec 2026) — preview overlays + batch/ZIP PASSED on device
+
+**Gate result:** end-to-end on the API 36 emulator (`-gpu guest`): installed
+the debug APK → picked the `hulya_signature.png` signature (Photo Picker) →
+picked **6 PDFs** in one SAF multi-select (`OpenMultipleDocuments`) — the
+three fixtures plus two duplicate-content Majeeda copies (`Report.pdf.pdf`,
+`Report.pdf`) and a no-placeholder PDF → typed the signer name → preview
+rendered the first PDF's page with the amber dashed placeholder outline and
+the signature drawn inside its exact blue `imageRect` → **Sign 6 PDFs** with
+per-file progress list → result card **"Signed 5 of 6 PDFs"** ("5
+placeholders filled across 5 PDFs (5 pages). 1 had no `{{SIGNATURE}}`
+placeholder and was skipped.") → **Save ZIP** via SAF (suggested
+`signed_pdfs.zip`) → pulled and verified on the host with PyMuPDF against
+the real Python pipeline using the same signature bytes/signer string:
+- ZIP has the expected 5 DEFLATED entries, CRC valid; name dedupe works —
+  the two `Report.pdf*` picks became `Report_signed.pdf` and
+  `Report_signed_2.pdf`, and the three fixture outputs match the server
+  filename-sanitizing rules (e.g. `… Majeeda Anna_ma_signed.pdf`).
+- Every output has `{{SIGNATURE}}` gone, a new 283×216 image with SMask
+  (79–99 alpha levels) at the reference rect within 0.1 pt, and a rendered
+  diff vs the Python reference of only **0.110–0.115%** channels
+  (anti-aliased edges, max delta 65). Diff vs the input is confined to the
+  placeholder + signature rect. Duplicate-source outputs are byte-identical.
+- **Share ZIP** opened the system chooser ("Sharing 1 file · signed_pdfs.zip",
+  `application/zip` FileProvider URI); **Sign other PDFs** reset cleared
+  PDFs/preview/results while keeping the signature + name.
+- Single-file flow did not regress: after reset, picking Majeeda alone
+  auto-rendered the preview → **Sign PDF** → "Signed" → **Save copy**
+  suggested `Letter of Acceptance MTs Sains Karimiyya - Majeeda Anna_ma_signed.pdf`,
+  the saved file is byte-identical to the batch ZIP entry, and **Share**
+  opened the PDF chooser.
+
+**Engine (M4):**
+- `Pipeline.analyzePdf(pdfBytes, signerName, signature, limits)` shares
+  `withDocument` validation/error mapping and the per-page `analyzePage`
+  decision chain with `processPdf`, so preview rects are guaranteed to be
+  the exact `imageRect`s signing will use; the document is never mutated.
+- New `Preview.kt` models (`PreviewPlaceholder`, `PagePreview` with
+  crop-box size + normalized rotation, `PreviewResult`) — pages without
+  placeholders are omitted but counted. New `PipelinePreviewTest` (5):
+  fixture preview == sign result + golden rects, synthetic placeholder,
+  rotation reporting (0/90/270 normalized), empty pages, shared input guards.
+- Probe note: PDFBox text positions are already in **display space** for
+  `/Rotate` pages (confirmed by rendering), so preview normalization divides
+  by the rotated display size. Rotated-page extraction itself has a
+  pre-existing limitation from the horizontal-only `MuPdfGrouper`
+  (`/Rotate 90` yields repeated partial matches, `/Rotate 180` none); all
+  fixtures are rotation 0 and preview matches signing on them.
+
+**App (M4):**
+- `sign/DocumentIo`: streamed reads with hard cap + exact `%PDF-` header
+  check shared by preview and signing.
+- `sign/PreviewGeometry`: pure display-size/normalize/render-size math
+  (Android-free, JVM-tested).
+- `sign/PreviewLoader`: engine `analyzePdf` → temp cache PDF → Android
+  `PdfRenderer` (white fill, long edge ≤960 px, max 6 placeholder pages with
+  "+N more" notice) → normalized `PreviewPageUi` rects; failures become
+  `PreviewState.Failed` without blocking signing. Unique temp file per run
+  so a cancelled render cannot delete the next one's input.
+- `ui/PreviewSection`: horizontal page cards with amber dashed placeholder
+  outline, translucent blue `imageRect`, signature bitmap drawn at the exact
+  target rect, page/placeholder summary and multi-PDF source label.
+- Batch ViewModel (`SignUiState`, `BatchItem`, `BatchProgress`,
+  `SignedOutput`): multi-select capped at `InputRules.MAX_BATCH_FILES = 20`,
+  per-file validation (metadata, size ≤50 MiB, header; invalid files are
+  skipped with an error banner), persistable permission, debounced preview
+  (400 ms cancel/restart on name edits, sequence guard against stale
+  results), sequential signing on IO with per-item status and progress,
+  per-file failures never abort the batch, outputs streamed to
+  `cacheDir/outputs/` (not kept on the heap) and cleaned on new batch/reset.
+- Export: `SignViewModel.saveTo` / `share` run streamed single-PDF or
+  `ZipExporter` (pure JVM, DEFLATED, 64 KiB buffer) ZIP (`signed_pdfs.zip`);
+  `InputRules.uniqueFileName` dedupes names case-insensitively with `_2`,
+  `_3`, … before the extension. FileProvider `share/` cache path reused.
+- `ui/SignRoute`/`SignScreen`: `OpenMultipleDocuments` picker, PDF list with
+  per-file remove + "Change PDFs", preview step card, "Sign N PDFs" button,
+  progress card with linear progress + per-file rows, result card (single
+  → `Save copy` + `Share`; multiple → `Save ZIP` + `Share ZIP`; failed /
+  no-placeholder rows), `CreateDocument("application/pdf" / "application/zip")`.
+- App unit tests: `PreviewGeometryTest` (5), `ZipExporterTest` (3),
+  `InputRulesTest` expanded to 5 (dedupe, batch cap/ZIP name). **Total JVM
+  tests: 56** (43 engine + 13 app). `./gradlew build` green (debug/release
+  APKs, lint 0 errors, all tests).
+- Emulator trap (again): `adb shell input text` duplicated/dropped chars on
+  the slow emulator; keyevent letter codes (A=29…Z=54, space=62, `'`=75)
+  were reliable, and UI dumps can be stale/fail — verify fields by
+  screenshot or fresh dump.
+
+**Left for M5:** stored signature (`EncryptedSharedPreferences`), strip
+input JS/OpenAction (S4), icon/splash, OSS-license notice, README section.
 
 ## Key risks & mitigations
 

@@ -81,7 +81,53 @@ object Pipeline {
         signerName: String,
         signature: SignatureImage,
         limits: SignLimits = SignLimits.DEFAULT,
-    ): SignResult {
+    ): SignResult = withDocument(pdfBytes, signerName, limits) { doc ->
+        processDocument(doc, signerName, signature)
+    }
+
+    /**
+     * Analyze [pdfBytes] without mutating it: for every page that contains
+     * placeholders, report the placeholder rects and the exact signature
+     * image rect [processPdf] will draw. Same input validation and
+     * [SignException] failures as [processPdf].
+     *
+     * Used by the app's preview step; pages without placeholders are
+     * omitted from [PreviewResult.pages].
+     */
+    fun analyzePdf(
+        pdfBytes: ByteArray,
+        signerName: String,
+        signature: SignatureImage,
+        limits: SignLimits = SignLimits.DEFAULT,
+    ): PreviewResult = withDocument(pdfBytes, signerName, limits) { doc ->
+        val pages = mutableListOf<PagePreview>()
+        for (pageIndex in 0 until doc.numberOfPages) {
+            val page = doc.getPage(pageIndex)
+            val analysis = analyzePage(page, signerName, signature) ?: continue
+            pages += PagePreview(
+                page = pageIndex + 1,
+                pageSize = analysis.pageSize,
+                rotation = analysis.rotation,
+                placeholders = analysis.decisions.map {
+                    PreviewPlaceholder(it.ph, it.imageRect)
+                },
+            )
+        }
+        PreviewResult(doc.numberOfPages, pages)
+    }
+
+    /**
+     * Shared input validation + load + error mapping for [processPdf] and
+     * [analyzePdf]: size / header / signer-name length before parsing, page
+     * count before any page work, parse failures as [SignException.Corrupt]
+     * and everything else as [SignException.EngineFailure].
+     */
+    private fun <T> withDocument(
+        pdfBytes: ByteArray,
+        signerName: String,
+        limits: SignLimits,
+        block: (PDDocument) -> T,
+    ): T {
         if (pdfBytes.size.toLong() > limits.maxInputBytes) {
             throw SignException.TooLarge(pdfBytes.size.toLong(), limits.maxInputBytes)
         }
@@ -99,7 +145,7 @@ object Pipeline {
                 if (doc.numberOfPages > limits.maxPages) {
                     throw SignException.TooManyPages(doc.numberOfPages, limits.maxPages)
                 }
-                processDocument(doc, signerName, signature)
+                block(doc)
             }
         } catch (e: SignException) {
             throw e
@@ -115,6 +161,86 @@ object Pipeline {
             bytes[2] == 'D'.code.toByte() && bytes[3] == 'F'.code.toByte() &&
             bytes[4] == '-'.code.toByte()
 
+    /** Per-page search + layout + decision chain, shared by sign and preview. */
+    private class PageAnalysis(
+        val pageSize: Pair<Float, Float>,
+        val rotation: Int,
+        val blocks: List<ParsedBlock>,
+        val placeholderRects: List<PdfRect>,
+        val nameRects: List<PdfRect>,
+        val decisions: List<PlaceholderDecision>,
+    )
+
+    /** Returns null when the page has no placeholders (preview skips it). */
+    private fun analyzePage(
+        page: PDPage,
+        signerName: String,
+        signature: SignatureImage,
+    ): PageAnalysis? {
+        val extractor = StreamOrderExtractor()
+        extractor.processPage(page)
+        val rawBlocks = MuPdfGrouper.group(extractor.chars)
+
+        val phRects = TextSearch.search(rawBlocks, PLACEHOLDER)
+        if (phRects.isEmpty()) return null
+
+        val layout = PageLayout.fromRaw(rawBlocks)
+        val nameRects = TextSearch.search(rawBlocks, signerName)
+        val allTextRects = layout.blocks.flatMap { b -> b.lines.map { it.rect } }
+
+        val decisions = mutableListOf<PlaceholderDecision>()
+        for (ph in phRects) {
+            val spaceAbove = SpaceFinder.findSpaceAbovePlaceholder(ph, allTextRects)
+            val spaceBelow = SpaceFinder.findSpaceBelowPlaceholder(ph, allTextRects)
+            val nameRect = SpaceFinder.findNearestRectBelow(ph, nameRects)
+            val textAboveRect = SpaceFinder.findNearestRectAbove(ph, allTextRects)
+
+            val spaceRect: PdfRect? = when {
+                spaceAbove != null && spaceBelow != null ->
+                    if (spaceBelow.height > spaceAbove.height) spaceBelow else spaceAbove
+                spaceBelow != null -> spaceBelow
+                spaceAbove != null -> spaceAbove
+                else -> null
+            }
+
+            var upperBoundary: Float? = null
+            var lowerBoundary: Float? = null
+            if (spaceRect != null) {
+                upperBoundary = textAboveRect?.y1 ?: spaceRect.y0
+                lowerBoundary = if (spaceRect.y0 >= ph.y1) {
+                    nameRect?.y0 ?: spaceRect.y1
+                } else {
+                    nameRect?.y0 ?: ph.y0
+                }
+            }
+
+            val (imgWidth, imgHeight) = Dimensions.computeImgDimensions(
+                ph, spaceRect, signature.aspectRatio, upperBoundary, lowerBoundary,
+            )
+            val alignment = layout.getAlignmentBlock(ph)
+            val imageRect = Position.computeSignaturePosition(
+                ph, spaceRect, alignment, imgWidth, imgHeight,
+                nameRect, upperBoundary, lowerBoundary,
+            )
+            decisions += PlaceholderDecision(
+                ph, spaceAbove, spaceBelow, nameRect, textAboveRect, spaceRect,
+                upperBoundary, lowerBoundary, imgWidth, imgHeight,
+                alignment, imageRect,
+            )
+        }
+
+        val rawRot = ((page.rotation % 360) + 360) % 360
+        val rotation = if (rawRot % 90 == 0) rawRot else 0
+        return PageAnalysis(
+            pageSize = page.cropBox.width to page.cropBox.height,
+            rotation = rotation,
+            blocks = layout.blocks,
+            placeholderRects = phRects,
+            nameRects = nameRects,
+            decisions = decisions,
+        )
+    }
+
     private fun processDocument(
         doc: PDDocument,
         signerName: String,
@@ -124,80 +250,29 @@ object Pipeline {
         var signatureXObject: PDImageXObject? = null // one per document
         for (pageIndex in 0 until doc.numberOfPages) {
             val page = doc.getPage(pageIndex)
-
-            val extractor = StreamOrderExtractor()
-            extractor.processPage(page)
-            val blocks = MuPdfGrouper.group(extractor.chars)
-
-            val phRects = TextSearch.search(blocks, PLACEHOLDER)
-            if (phRects.isEmpty()) continue
-
-            val layout = PageLayout.fromRaw(blocks)
-            val nameRects = TextSearch.search(blocks, signerName)
-            val allTextRects = layout.blocks.flatMap { b -> b.lines.map { it.rect } }
+            val analysis = analyzePage(page, signerName, signature) ?: continue
 
             // Content-stream surgery removes every placeholder glyph on
             // the page — before any of our content is appended
             // (setContents replaces the whole /Contents array).
             stripPlaceholders(doc, page)
 
-            val decisions = mutableListOf<PlaceholderDecision>()
-            for (ph in phRects) {
-                val spaceAbove = SpaceFinder.findSpaceAbovePlaceholder(ph, allTextRects)
-                val spaceBelow = SpaceFinder.findSpaceBelowPlaceholder(ph, allTextRects)
-                val nameRect = SpaceFinder.findNearestRectBelow(ph, nameRects)
-                val textAboveRect = SpaceFinder.findNearestRectAbove(ph, allTextRects)
-
-                val spaceRect: PdfRect? = when {
-                    spaceAbove != null && spaceBelow != null ->
-                        if (spaceBelow.height > spaceAbove.height) spaceBelow else spaceAbove
-                    spaceBelow != null -> spaceBelow
-                    spaceAbove != null -> spaceAbove
-                    else -> null
-                }
-
-                var upperBoundary: Float? = null
-                var lowerBoundary: Float? = null
-                if (spaceRect != null) {
-                    upperBoundary = textAboveRect?.y1 ?: spaceRect.y0
-                    lowerBoundary = if (spaceRect.y0 >= ph.y1) {
-                        nameRect?.y0 ?: spaceRect.y1
-                    } else {
-                        nameRect?.y0 ?: ph.y0
-                    }
-                }
-
-                val (imgWidth, imgHeight) = Dimensions.computeImgDimensions(
-                    ph, spaceRect, signature.aspectRatio, upperBoundary, lowerBoundary,
-                )
-                val alignment = layout.getAlignmentBlock(ph)
-                val imageRect = Position.computeSignaturePosition(
-                    ph, spaceRect, alignment, imgWidth, imgHeight,
-                    nameRect, upperBoundary, lowerBoundary,
-                )
-                decisions += PlaceholderDecision(
-                    ph, spaceAbove, spaceBelow, nameRect, textAboveRect, spaceRect,
-                    upperBoundary, lowerBoundary, imgWidth, imgHeight,
-                    alignment, imageRect,
-                )
-            }
-
             // --- mutation (writer.py): fill + image -------------
             // One appended content stream and one shared image XObject
             // for the whole document (was: one of each per placeholder).
-            if (decisions.isNotEmpty()) {
+            if (analysis.decisions.isNotEmpty()) {
                 val img = signatureXObject
                     ?: makeImageXObject(doc, signature).also { signatureXObject = it }
-                writeSignatures(doc, page, decisions, img)
+                writeSignatures(doc, page, analysis.decisions, img)
             }
 
             pageResults += PageResult(
                 page = pageIndex + 1,
-                pageSize = page.cropBox.width to page.cropBox.height,
-                placeholderRects = phRects,
-                nameRects = nameRects,
-                blocks = layout.blocks,
-                decisions = decisions,
+                pageSize = analysis.pageSize,
+                placeholderRects = analysis.placeholderRects,
+                nameRects = analysis.nameRects,
+                blocks = analysis.blocks,
+                decisions = analysis.decisions,
             )
         }
 

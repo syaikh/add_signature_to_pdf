@@ -10,6 +10,12 @@ import java.util.Locale
  */
 object InputRules {
 
+    /** Mirrors server `MAX_BULK_FILES` (web/security.py). */
+    const val MAX_BATCH_FILES = 20
+
+    /** Mirrors the server bulk download filename (web/routers/bulk.py). */
+    const val ZIP_FILE_NAME = "signed_pdfs.zip"
+
     // Python `\w` ≈ unicode letters/digits/underscore.
     private val UNSAFE_NAME = Regex("[^\\p{L}\\p{N}_.\\- ]")
     private val UNSAFE_EXT = Regex("[^\\p{L}\\p{N}_.]")
@@ -41,6 +47,24 @@ object InputRules {
     fun signedFileName(displayName: String?): String {
         val safe = sanitizeFilename(displayName)
         return secureFilenameForDownload(safe.replace(".pdf", "") + "_signed.pdf")
+    }
+
+    /**
+     * Deduplicates batch output names case-insensitively (`Foo_signed.pdf`,
+     * `foo_signed_2.pdf`, …) and records the chosen name in [usedLowercase].
+     * Prevents ZIP entry collisions on case-insensitive extractors.
+     */
+    fun uniqueFileName(preferred: String, usedLowercase: MutableSet<String>): String {
+        var candidate = preferred
+        var n = 2
+        while (!usedLowercase.add(candidate.lowercase(Locale.US))) {
+            val dot = preferred.lastIndexOf('.')
+            val stem = if (dot > 0) preferred.substring(0, dot) else preferred
+            val ext = if (dot > 0) preferred.substring(dot) else ""
+            candidate = "${stem}_$n$ext"
+            n++
+        }
+        return candidate
     }
 
     /** Same format as the web frontend's `formatSize`. */

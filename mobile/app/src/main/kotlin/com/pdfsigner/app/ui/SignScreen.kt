@@ -1,6 +1,7 @@
 package com.pdfsigner.app.ui
 
 import android.content.Intent
+import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -13,6 +14,7 @@ import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -58,15 +60,17 @@ import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.pdfsigner.app.sign.BatchItem
 import com.pdfsigner.app.sign.InputRules
+import com.pdfsigner.app.sign.SignItemStatus
 import com.pdfsigner.app.sign.SignUiState
 import com.pdfsigner.app.sign.SignViewModel
 import com.pdfsigner.engine.PLACEHOLDER
 import com.pdfsigner.engine.SignLimits
 
 /**
- * Stateful entry point: wires SAF/camera launchers and one-shot effects
- * (share chooser, snackbar) to the ViewModel.
+ * Stateful entry point: wires SAF (multi-select), gallery, camera, save
+ * (PDF + ZIP) launchers and one-shot effects (share chooser, snackbar).
  */
 @Composable
 fun SignRoute(viewModel: SignViewModel = viewModel()) {
@@ -75,8 +79,8 @@ fun SignRoute(viewModel: SignViewModel = viewModel()) {
     val snackbarHostState = remember { SnackbarHostState() }
 
     val pdfPicker = rememberLauncherForActivityResult(
-        ActivityResultContracts.OpenDocument(),
-    ) { uri -> if (uri != null) viewModel.onPdfPicked(uri) }
+        ActivityResultContracts.OpenMultipleDocuments(),
+    ) { uris -> if (uris.isNotEmpty()) viewModel.onPdfsPicked(uris) }
 
     val imagePicker = rememberLauncherForActivityResult(
         ActivityResultContracts.PickVisualMedia(),
@@ -86,9 +90,13 @@ fun SignRoute(viewModel: SignViewModel = viewModel()) {
         ActivityResultContracts.TakePicture(),
     ) { ok -> viewModel.onCameraResult(ok) }
 
-    val saveLauncher = rememberLauncherForActivityResult(
+    val savePdfLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("application/pdf"),
-    ) { uri -> if (uri != null) viewModel.saveTo(uri) }
+    ) { uri -> if (uri != null) viewModel.saveTo(uri, zip = false) }
+
+    val saveZipLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/zip"),
+    ) { uri -> if (uri != null) viewModel.saveTo(uri, zip = true) }
 
     LaunchedEffect(state.toast) {
         val msg = state.toast ?: return@LaunchedEffect
@@ -96,14 +104,22 @@ fun SignRoute(viewModel: SignViewModel = viewModel()) {
         viewModel.onToastShown()
     }
 
-    LaunchedEffect(state.shareUri) {
-        val uri = state.shareUri ?: return@LaunchedEffect
-        val send = Intent(Intent.ACTION_SEND).apply {
-            type = "application/pdf"
-            putExtra(Intent.EXTRA_STREAM, uri)
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    LaunchedEffect(state.shareRequest) {
+        val req = state.shareRequest ?: return@LaunchedEffect
+        val send = if (req.uris.size > 1) {
+            Intent(Intent.ACTION_SEND_MULTIPLE).apply {
+                type = req.mimeType
+                putParcelableArrayListExtra(Intent.EXTRA_STREAM, ArrayList(req.uris))
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+        } else {
+            Intent(Intent.ACTION_SEND).apply {
+                type = req.mimeType
+                putExtra(Intent.EXTRA_STREAM, req.uris.first())
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
         }
-        context.startActivity(Intent.createChooser(send, "Share signed PDF"))
+        context.startActivity(Intent.createChooser(send, req.title))
         viewModel.onShareLaunched()
     }
 
@@ -111,6 +127,7 @@ fun SignRoute(viewModel: SignViewModel = viewModel()) {
         state = state,
         snackbarHostState = snackbarHostState,
         onPickPdf = { pdfPicker.launch(arrayOf("application/pdf")) },
+        onRemovePdf = viewModel::removePdf,
         onPickImage = {
             imagePicker.launch(
                 PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
@@ -121,7 +138,13 @@ fun SignRoute(viewModel: SignViewModel = viewModel()) {
         },
         onNameChange = viewModel::onNameChange,
         onSign = viewModel::sign,
-        onSave = { state.signed?.let { saveLauncher.launch(it.fileName) } },
+        onSave = {
+            val outputs = state.signedOutputs
+            when {
+                outputs.size == 1 -> savePdfLauncher.launch(outputs.single().fileName)
+                outputs.size > 1 -> saveZipLauncher.launch(InputRules.ZIP_FILE_NAME)
+            }
+        },
         onShare = viewModel::share,
         onReset = viewModel::reset,
         onDismissError = viewModel::dismissError,
@@ -134,6 +157,7 @@ fun SignScreen(
     state: SignUiState,
     snackbarHostState: SnackbarHostState,
     onPickPdf: () -> Unit,
+    onRemovePdf: (Uri) -> Unit,
     onPickImage: () -> Unit,
     onTakePhoto: () -> Unit,
     onNameChange: (String) -> Unit,
@@ -143,9 +167,9 @@ fun SignScreen(
     onReset: () -> Unit,
     onDismissError: () -> Unit,
 ) {
-    val inputEnabled = !state.signing && !state.writing
+    val inputEnabled = state.inputEnabled
     val canSign = inputEnabled &&
-        state.pdf != null &&
+        state.pdfs.isNotEmpty() &&
         state.signature != null &&
         state.signerName.isNotBlank()
 
@@ -166,7 +190,7 @@ fun SignScreen(
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
             Text(
-                "Sign $PLACEHOLDER placeholders offline — nothing leaves your device.",
+                "Sign $PLACEHOLDER placeholders offline — pick one or more PDFs. Nothing leaves your device.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -175,11 +199,12 @@ fun SignScreen(
                 ErrorBanner(message, onDismissError)
             }
 
-            StepCard(step = 1, title = "PDF document") {
+            StepCard(step = 1, title = "PDF documents") {
                 PdfSection(
                     state = state,
                     inputEnabled = inputEnabled,
                     onPickPdf = onPickPdf,
+                    onRemovePdf = onRemovePdf,
                 )
             }
 
@@ -215,6 +240,14 @@ fun SignScreen(
                 )
             }
 
+            StepCard(step = 4, title = "Preview") {
+                PreviewSection(
+                    state = state.preview,
+                    signaturePreview = state.signaturePreview,
+                    pdfCount = state.pdfs.size,
+                )
+            }
+
             Button(
                 onClick = onSign,
                 enabled = canSign,
@@ -226,23 +259,23 @@ fun SignScreen(
                     CircularProgressIndicator(
                         modifier = Modifier.size(18.dp),
                         strokeWidth = 2.dp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
+                    Spacer(Modifier.size(8.dp))
+                    Text("Signing…")
                 } else {
-                    Text("Sign PDF")
+                    Text(
+                        if (state.pdfs.size > 1) {
+                            "Sign ${state.pdfs.size} PDFs"
+                        } else {
+                            "Sign PDF"
+                        },
+                    )
                 }
             }
 
-            if (state.signing) {
-                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-                Text(
-                    "Signing on-device…",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-
-            state.signed?.let { signed ->
-                SignedSection(
+            if (state.signing || state.items.isNotEmpty()) {
+                BatchSection(
                     state = state,
                     onSave = onSave,
                     onShare = onShare,
@@ -326,34 +359,54 @@ private fun PdfSection(
     state: SignUiState,
     inputEnabled: Boolean,
     onPickPdf: () -> Unit,
+    onRemovePdf: (Uri) -> Unit,
 ) {
-    val pdf = state.pdf
-    if (pdf == null) {
-        Button(onClick = onPickPdf, enabled = inputEnabled) { Text("Choose PDF") }
+    if (state.pdfs.isEmpty()) {
+        Button(onClick = onPickPdf, enabled = inputEnabled) { Text("Choose PDFs") }
         Text(
-            "Pick a PDF that contains the $PLACEHOLDER placeholder.",
+            "Pick one or more PDFs containing the $PLACEHOLDER placeholder (up to ${InputRules.MAX_BATCH_FILES} at once).",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
     } else {
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            state.pdfs.forEach { pdf ->
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            pdf.name,
+                            style = MaterialTheme.typography.titleSmall,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            pdf.sizeBytes?.let { InputRules.formatFileSize(it) } ?: "PDF document",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    TextButton(
+                        onClick = { onRemovePdf(pdf.uri) },
+                        enabled = inputEnabled,
+                    ) { Text("Remove") }
+                }
+            }
+        }
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    pdf.name,
-                    style = MaterialTheme.typography.titleSmall,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Text(
-                    pdf.sizeBytes?.let { InputRules.formatFileSize(it) } ?: "PDF document",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+            OutlinedButton(onClick = onPickPdf, enabled = inputEnabled) {
+                Text(if (state.pdfs.size == 1) "Change PDF" else "Change PDFs")
             }
-            TextButton(onClick = onPickPdf, enabled = inputEnabled) { Text("Change") }
+            Text(
+                if (state.pdfs.size == 1) "1 PDF selected" else "${state.pdfs.size} PDFs selected",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
         }
     }
 }
@@ -404,24 +457,30 @@ private fun SignatureSection(
 }
 
 @Composable
-private fun SignedSection(
+private fun BatchSection(
     state: SignUiState,
     onSave: () -> Unit,
     onShare: () -> Unit,
     onReset: () -> Unit,
 ) {
-    val signed = state.signed ?: return
-    val noPlaceholder = signed.placeholderCount == 0
-    val container = if (noPlaceholder) {
-        MaterialTheme.colorScheme.secondaryContainer
-    } else {
-        MaterialTheme.colorScheme.primaryContainer
+    val signed = state.signedOutputs
+    val failed = state.items.count { it.status == SignItemStatus.FAILED }
+    val noPlaceholder = state.items.count { it.status == SignItemStatus.NO_PLACEHOLDER }
+    val total = state.items.size
+
+    val container = when {
+        state.signing -> MaterialTheme.colorScheme.surfaceVariant
+        signed.isNotEmpty() -> MaterialTheme.colorScheme.primaryContainer
+        failed > 0 -> MaterialTheme.colorScheme.errorContainer
+        else -> MaterialTheme.colorScheme.secondaryContainer
     }
-    val content = if (noPlaceholder) {
-        MaterialTheme.colorScheme.onSecondaryContainer
-    } else {
-        MaterialTheme.colorScheme.onPrimaryContainer
+    val content = when {
+        state.signing -> MaterialTheme.colorScheme.onSurfaceVariant
+        signed.isNotEmpty() -> MaterialTheme.colorScheme.onPrimaryContainer
+        failed > 0 -> MaterialTheme.colorScheme.onErrorContainer
+        else -> MaterialTheme.colorScheme.onSecondaryContainer
     }
+
     Surface(
         color = container,
         contentColor = content,
@@ -432,63 +491,192 @@ private fun SignedSection(
             modifier = Modifier.padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            if (noPlaceholder) {
+            if (state.signing) {
+                val progress = state.progress
+                val done = progress?.completed ?: 0
+                val tot = (progress?.total ?: total).coerceAtLeast(1)
+                val frac = (done.toFloat() / tot).coerceIn(0f, 1f)
                 Text(
-                    "No placeholder found",
+                    "Signing PDFs",
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.SemiBold,
                 )
-                Text(
-                    "No $PLACEHOLDER placeholder was found in this PDF, so nothing was changed.",
-                    style = MaterialTheme.typography.bodyMedium,
+                LinearProgressIndicator(
+                    progress = { frac },
+                    modifier = Modifier.fillMaxWidth(),
                 )
-                TextButton(onClick = onReset, enabled = !state.writing) {
-                    Text("Choose another PDF")
-                }
-            } else {
-                Text(
-                    "Signed",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold,
-                )
-                val ph = signed.placeholderCount
-                val pages = signed.signedPageCount
+                val currentIndex = (done + 1).coerceAtMost(tot)
+                val currentName = progress?.currentName
                 Text(
                     buildString {
-                        append(ph)
-                        append(if (ph == 1) " placeholder" else " placeholders")
-                        append(" filled on ")
-                        append(pages)
-                        append(if (pages == 1) " page" else " pages")
-                        append('.')
+                        append("File $currentIndex of $tot")
+                        if (!currentName.isNullOrBlank()) append(" · $currentName")
                     },
-                    style = MaterialTheme.typography.bodyMedium,
-                )
-                Text(
-                    signed.fileName,
                     style = MaterialTheme.typography.bodySmall,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
                 )
-                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Button(
-                        onClick = onSave,
-                        enabled = !state.writing,
-                        modifier = Modifier.weight(1f),
-                    ) { Text("Save copy") }
-                    OutlinedButton(
-                        onClick = onShare,
-                        enabled = !state.writing,
-                        modifier = Modifier.weight(1f),
-                    ) { Text("Share") }
+                BatchItemList(state.items)
+            } else {
+                val title = when {
+                    signed.isNotEmpty() && total == 1 -> "Signed"
+                    signed.isNotEmpty() -> "Signed ${signed.size} of $total PDFs"
+                    failed > 0 -> "Couldn't sign"
+                    total > 1 -> "No placeholders found"
+                    else -> "No placeholder found"
+                }
+                Text(
+                    title,
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                if (signed.isNotEmpty()) {
+                    val ph = signed.sumOf { it.placeholderCount }
+                    val pages = signed.sumOf { it.signedPageCount }
+                    Text(
+                        buildString {
+                            append(ph)
+                            append(if (ph == 1) " placeholder" else " placeholders")
+                            append(" filled across ")
+                            append(signed.size)
+                            append(if (signed.size == 1) " PDF" else " PDFs")
+                            append(" (")
+                            append(pages)
+                            append(if (pages == 1) " page" else " pages")
+                            append(").")
+                        },
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                }
+                if (signed.isNotEmpty() && failed > 0) {
+                    Text(
+                        "$failed failed.",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
+                if (signed.isNotEmpty() && noPlaceholder > 0) {
+                    Text(
+                        "$noPlaceholder had no $PLACEHOLDER placeholder and " +
+                            (if (noPlaceholder == 1) "was" else "were") + " skipped.",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
+                if (signed.isNotEmpty()) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Button(
+                            onClick = onSave,
+                            enabled = !state.writing,
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text(if (signed.size == 1) "Save copy" else "Save ZIP")
+                        }
+                        OutlinedButton(
+                            onClick = onShare,
+                            enabled = !state.writing,
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text(if (signed.size == 1) "Share" else "Share ZIP")
+                        }
+                    }
+                    Text(
+                        if (signed.size == 1) {
+                            signed.single().fileName
+                        } else {
+                            "${InputRules.ZIP_FILE_NAME} · ${signed.size} files"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
                 if (state.writing) {
                     LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
                 }
+                BatchItemList(state.items)
                 TextButton(onClick = onReset, enabled = !state.writing) {
-                    Text("Sign another PDF")
+                    Text("Sign other PDFs")
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun BatchItemList(items: List<BatchItem>) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        items.forEach { item -> BatchItemRow(item) }
+    }
+}
+
+@Composable
+private fun BatchItemRow(item: BatchItem) {
+    Row(
+        verticalAlignment = Alignment.Top,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .padding(top = 2.dp)
+                .size(16.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (item.status == SignItemStatus.SIGNING) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(16.dp),
+                    strokeWidth = 2.dp,
+                )
+            } else {
+                val dotColor = when (item.status) {
+                    SignItemStatus.SIGNED -> MaterialTheme.colorScheme.primary
+                    SignItemStatus.NO_PLACEHOLDER -> MaterialTheme.colorScheme.secondary
+                    SignItemStatus.FAILED -> MaterialTheme.colorScheme.error
+                    SignItemStatus.PENDING -> MaterialTheme.colorScheme.outline
+                    SignItemStatus.SIGNING -> MaterialTheme.colorScheme.primary
+                }
+                Box(
+                    modifier = Modifier
+                        .size(10.dp)
+                        .clip(CircleShape)
+                        .background(dotColor),
+                )
+            }
+        }
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Text(
+                item.source.name,
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.Medium,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            val detail = when (item.status) {
+                SignItemStatus.PENDING -> "Waiting"
+                SignItemStatus.SIGNING -> "Signing…"
+                SignItemStatus.SIGNED -> {
+                    val out = item.signed
+                    if (out != null) {
+                        val ph = out.placeholderCount
+                        val pg = out.signedPageCount
+                        "$ph ${if (ph == 1) "placeholder" else "placeholders"} on " +
+                            "$pg ${if (pg == 1) "page" else "pages"} · " +
+                            "${InputRules.formatFileSize(out.sizeBytes)} → ${out.fileName}"
+                    } else {
+                        "Signed"
+                    }
+                }
+                SignItemStatus.NO_PLACEHOLDER -> "No $PLACEHOLDER placeholder — skipped"
+                SignItemStatus.FAILED -> item.reason ?: "Failed"
+            }
+            Text(
+                detail,
+                style = MaterialTheme.typography.bodySmall,
+                color = if (item.status == SignItemStatus.FAILED) {
+                    MaterialTheme.colorScheme.error
+                } else {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                },
+            )
         }
     }
 }
@@ -537,6 +725,7 @@ private fun SignScreenPreview() {
             state = SignUiState(signerName = "Budi Santoso"),
             snackbarHostState = remember { SnackbarHostState() },
             onPickPdf = {},
+            onRemovePdf = {},
             onPickImage = {},
             onTakePhoto = {},
             onNameChange = {},

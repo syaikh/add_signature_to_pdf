@@ -33,6 +33,28 @@ class InputRulesTest {
     }
 
     @Test
+    fun uniqueFileNameAvoidsCollisionsCaseInsensitively() {
+        val used = mutableSetOf<String>()
+        assertEquals("Doc_signed.pdf", InputRules.uniqueFileName("Doc_signed.pdf", used))
+        assertEquals("Doc_signed_2.pdf", InputRules.uniqueFileName("Doc_signed.pdf", used))
+        // Case-insensitive clash: "doc_signed.pdf" would overwrite On a
+        // case-insensitive filesystem/ZIP extractor.
+        assertEquals("doc_signed_3.pdf", InputRules.uniqueFileName("doc_signed.pdf", used))
+        assertEquals("Other_signed.pdf", InputRules.uniqueFileName("Other_signed.pdf", used))
+        // Name without an extension keeps the suffix at the end.
+        val usedNoExt = mutableSetOf<String>()
+        assertEquals("report", InputRules.uniqueFileName("report", usedNoExt))
+        assertEquals("report_2", InputRules.uniqueFileName("report", usedNoExt))
+        assertEquals("report_3", InputRules.uniqueFileName("report", usedNoExt))
+    }
+
+    @Test
+    fun batchCapAndZipNameMatchServer() {
+        assertEquals(20, InputRules.MAX_BATCH_FILES)
+        assertEquals("signed_pdfs.zip", InputRules.ZIP_FILE_NAME)
+    }
+
+    @Test
     fun formatFileSize() {
         assertEquals("0 B", InputRules.formatFileSize(0))
         assertEquals("1023 B", InputRules.formatFileSize(1023))
