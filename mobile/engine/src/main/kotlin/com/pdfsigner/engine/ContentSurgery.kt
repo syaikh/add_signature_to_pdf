@@ -95,7 +95,10 @@ internal object ContentSurgery {
                     val idx = i - 1
                     val strTok = tokens.getOrNull(idx) as? Tok.Str ?: continue
                     if (idx in handledStrs) continue
-                    if (handleSingleString(strTok, tok, currentFont, replacements)) {
+                    if (handleSingleString(
+                            content, tokens, idx, strTok, tok, currentFont, replacements,
+                        )
+                    ) {
                         handledStrs += idx
                     }
                 }
@@ -168,6 +171,9 @@ internal object ContentSurgery {
 
     /** Returns true when a replacement was emitted (caller marks the token). */
     private fun handleSingleString(
+        content: ByteArray,
+        tokens: List<Tok>,
+        strIdx: Int,
         strTok: Tok.Str,
         opTok: Tok.Op,
         font: PDFont?,
@@ -183,15 +189,42 @@ internal object ContentSurgery {
         val after = strTok.bytes.copyOfRange(cutEnd, strTok.bytes.size)
 
         if (before.isEmpty() && after.isEmpty()) {
+            // Leave the operator (and any `"` operands) in place: `() Tj`,
+            // `() '` and `() "` all keep their line-move/word-spacing effects.
             out += Replacement(strTok.start, strTok.end, emptyString(strTok.isHex))
         } else {
             // Convert `str Tj` → `[before after] TJ`: the array form accepts two
             // adjacent strings, and layout is irrelevant — the region is
-            // painted white afterwards.
-            val repl = byteArrayOf('['.code.toByte()) +
+            // painted white afterwards. `'` and `"` also move to the next line
+            // (`"` additionally applies word/char spacing), so those effects
+            // must be preserved in the replacement.
+            val tj = byteArrayOf('['.code.toByte()) +
                 strOf(before, strTok.isHex) + strOf(after, strTok.isHex) +
                 "] TJ".toByteArray(Charsets.US_ASCII)
-            out += Replacement(strTok.start, opTok.end, repl)
+            when (opTok.name) {
+                "'" -> {
+                    val repl = "T* ".toByteArray(Charsets.US_ASCII) + tj
+                    out += Replacement(strTok.start, opTok.end, repl)
+                }
+                "\"" -> {
+                    // Operands precede the string: `aw ac str "` →
+                    // `aw Tw ac Tc T* [before after] TJ`.
+                    val awTok = tokens.getOrNull(strIdx - 2) as? Tok.Other
+                    val acTok = tokens.getOrNull(strIdx - 1) as? Tok.Other
+                    if (awTok != null && acTok != null) {
+                        val aw = content.copyOfRange(awTok.start, awTok.end)
+                        val ac = content.copyOfRange(acTok.start, acTok.end)
+                        val repl = aw +
+                            " Tw ".toByteArray(Charsets.US_ASCII) + ac +
+                            " Tc T* ".toByteArray(Charsets.US_ASCII) + tj
+                        out += Replacement(awTok.start, opTok.end, repl)
+                    } else {
+                        val repl = "T* ".toByteArray(Charsets.US_ASCII) + tj
+                        out += Replacement(strTok.start, opTok.end, repl)
+                    }
+                }
+                else -> out += Replacement(strTok.start, opTok.end, tj)
+            }
         }
         return true
     }
@@ -255,11 +288,20 @@ internal object ContentSurgery {
         val out = ByteArrayOutputStream(bytes.size + 2)
         out.write('('.code.toByte().toInt())
         for (b in bytes) {
-            when (b.toInt().toChar()) {
-                '(' -> out.write("\\(".toByteArray(Charsets.US_ASCII))
-                ')' -> out.write("\\)".toByteArray(Charsets.US_ASCII))
-                '\\' -> out.write("\\\\".toByteArray(Charsets.US_ASCII))
-                else -> out.write(b.toInt())
+            val v = b.toInt() and 0xFF
+            when (v) {
+                '('.code -> out.write("\\(".toByteArray(Charsets.US_ASCII))
+                ')'.code -> out.write("\\)".toByteArray(Charsets.US_ASCII))
+                '\\'.code -> out.write("\\\\".toByteArray(Charsets.US_ASCII))
+                '\r'.code -> out.write("\\r".toByteArray(Charsets.US_ASCII))
+                '\n'.code -> out.write("\\n".toByteArray(Charsets.US_ASCII))
+                in 0..31, 127 -> {
+                    out.write('\\'.code)
+                    out.write('0'.code + ((v shr 6) and 7))
+                    out.write('0'.code + ((v shr 3) and 7))
+                    out.write('0'.code + (v and 7))
+                }
+                else -> out.write(v)
             }
         }
         out.write(')'.code.toByte().toInt())
@@ -364,6 +406,11 @@ internal object ContentSurgery {
         else -> false
     }
 
+    private fun isOperatorChar(b: Byte): Boolean {
+        val c = b.toInt().toChar()
+        return c in 'a'..'z' || c in 'A'..'Z' || c == '*' || c == '\'' || c == '"'
+    }
+
     private fun isOperator(word: String) = word.isNotEmpty() && word.all { c ->
         c in 'a'..'z' || c in 'A'..'Z' || c == '*' || c == '\'' || c == '"'
     }
@@ -432,11 +479,34 @@ internal object ContentSurgery {
         while (i < n) {
             if (content[i].toInt().toChar() == 'E' && i + 1 < n && content[i + 1].toInt().toChar() == 'I') {
                 val beforeOk = i == 0 || isWhitespace(content[i - 1]) || content[i - 1] == '>'.code.toByte()
-                val afterOk = i + 2 >= n || isWhitespace(content[i + 2]) || isDelimiter(content[i + 2])
-                if (beforeOk && afterOk) return i + 2
+                if (beforeOk && looksLikeTokenAfter(content, i + 2)) return i + 2
             }
             i++
         }
         return n
+    }
+
+    /**
+     * Heuristic guard against the common `" EI "` false positive in binary
+     * inline-image data: after `EI` (and optional whitespace) the next token
+     * must be the end, a delimiter, or a valid operator word.
+     */
+    private fun looksLikeTokenAfter(content: ByteArray, from: Int): Boolean {
+        var j = from
+        val n = content.size
+        while (j < n && isWhitespace(content[j])) j++
+        if (j >= n) return true
+        val b = content[j]
+        // After an inline image the next token is normally an operator word
+        // or a name operand (`/X`); strings/arrays/dicts starting right after
+        // binary data are far more likely to be a false `EI` inside the data.
+        if (b == '/'.code.toByte()) return true
+        if (!isOperatorChar(b)) return false
+        var k = j
+        while (k < n && !isWhitespace(content[k]) && !isDelimiter(content[k])) {
+            if (!isOperatorChar(content[k])) return false
+            k++
+        }
+        return true
     }
 }

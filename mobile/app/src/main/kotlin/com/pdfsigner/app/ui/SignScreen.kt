@@ -1,6 +1,7 @@
 package com.pdfsigner.app.ui
 
 import android.content.ActivityNotFoundException
+import android.content.ClipData
 import android.content.Intent
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -110,16 +111,20 @@ fun SignRoute(viewModel: SignViewModel = viewModel()) {
 
     LaunchedEffect(state.shareRequest) {
         val req = state.shareRequest ?: return@LaunchedEffect
+        val clip = ClipData.newRawUri(null, req.uris.first())
+        for (i in 1 until req.uris.size) clip.addItem(ClipData.Item(req.uris[i]))
         val send = if (req.uris.size > 1) {
             Intent(Intent.ACTION_SEND_MULTIPLE).apply {
                 type = req.mimeType
                 putParcelableArrayListExtra(Intent.EXTRA_STREAM, ArrayList(req.uris))
+                clipData = clip
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
         } else {
             Intent(Intent.ACTION_SEND).apply {
                 type = req.mimeType
                 putExtra(Intent.EXTRA_STREAM, req.uris.first())
+                clipData = clip
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
         }
@@ -143,7 +148,16 @@ fun SignRoute(viewModel: SignViewModel = viewModel()) {
             )
         },
         onTakePhoto = {
-            viewModel.createCaptureUri()?.let { cameraLauncher.launch(it) }
+            val captureUri = viewModel.createCaptureUri()
+            if (captureUri != null) {
+                try {
+                    cameraLauncher.launch(captureUri)
+                } catch (e: ActivityNotFoundException) {
+                    viewModel.onCameraUnavailable()
+                } catch (e: SecurityException) {
+                    viewModel.onCameraUnavailable()
+                }
+            }
         },
         onClearSignature = viewModel::clearSignature,
         onNameChange = viewModel::onNameChange,

@@ -5,6 +5,8 @@
     <application
         android:icon="@mipmap/ic_launcher"
         android:label="PDF Signer"
+        android:allowBackup="false"
+        android:fullBackupContent="false"
         android:roundIcon="@mipmap/ic_launcher_round"
         android:supportsRtl="true"
         android:theme="@style/Theme.PdfSigner">

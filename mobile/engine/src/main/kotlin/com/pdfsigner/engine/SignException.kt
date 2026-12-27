@@ -28,6 +28,9 @@ sealed class SignException(message: String, cause: Throwable? = null) :
     /** PDFBox could not parse the document (damaged/encrypted/not PDF). */
     class Corrupt(cause: Throwable) : SignException("Could not read PDF", cause)
 
+    /** Placeholder text survived content-stream surgery (fail closed). */
+    class PlaceholderRemovalFailed : SignException("Could not remove placeholder")
+
     /** Unexpected failure while processing a readable document. */
     class EngineFailure(cause: Throwable) :
         SignException("Failed to process PDF", cause)

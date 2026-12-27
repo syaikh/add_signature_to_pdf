@@ -1,8 +1,10 @@
 package com.pdfsigner.engine
 
+import org.apache.pdfbox.Loader
 import org.apache.pdfbox.cos.COSArray
 import org.apache.pdfbox.cos.COSName
 import org.apache.pdfbox.cos.COSStream
+import org.apache.pdfbox.io.IOUtils
 import org.apache.pdfbox.pdmodel.PDDocument
 import org.apache.pdfbox.pdmodel.PDPage
 import org.apache.pdfbox.pdmodel.PDPageContentStream
@@ -11,9 +13,13 @@ import org.apache.pdfbox.pdmodel.graphics.color.PDDeviceGray
 import org.apache.pdfbox.pdmodel.graphics.color.PDDeviceRGB
 import org.apache.pdfbox.pdmodel.graphics.image.PDImageXObject
 import org.apache.pdfbox.text.StreamOrderExtractor
-import org.apache.pdfbox.Loader
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileInputStream
+import java.io.IOException
+import java.io.InputStream
+import java.util.concurrent.CancellationException
 
 /** One placeholder's full decision chain (mirrors dump_golden.py fields). */
 data class PlaceholderDecision(
@@ -51,6 +57,12 @@ class SignResult(
     val pages: List<PageResult>,
 )
 
+/** Lean result of [Pipeline.processPdfToFile] — no output bytes or page model. */
+data class SignFileResult(
+    val placeholderCount: Int,
+    val signedPageCount: Int,
+)
+
 /**
  * Port of `src/processing/pipeline.py` + `src/pdf/writer.py`.
  *
@@ -68,6 +80,9 @@ class SignResult(
  */
 object Pipeline {
 
+    /** Hard cap on a page's decoded content stream(s) during surgery. */
+    private const val MAX_PAGE_CONTENT_BYTES = 8L * 1024 * 1024
+
     /**
      * Sign every `{{SIGNATURE}}` placeholder in [pdfBytes].
      *
@@ -81,8 +96,35 @@ object Pipeline {
         signerName: String,
         signature: SignatureImage,
         limits: SignLimits = SignLimits.DEFAULT,
-    ): SignResult = withDocument(pdfBytes, signerName, limits) { doc ->
-        processDocument(doc, signerName, signature)
+    ): SignResult = withDocumentBytes(pdfBytes, signerName, limits) { doc ->
+        val pages = processDocument(doc, signerName, signature)
+        val out = ByteArrayOutputStream()
+        doc.save(out)
+        SignResult(out.toByteArray(), pages)
+    }
+
+    /**
+     * File-to-file signing for mobile: PDFBox reads the input file and spills
+     * decompressed stream caches to temp files instead of holding the whole
+     * PDF in the heap, and the output is written straight to [outputFile].
+     *
+     * When the document has no placeholders, nothing is written to
+     * [outputFile] and `placeholderCount == 0` is returned (the app skips
+     * those files anyway).
+     */
+    fun processPdfToFile(
+        inputFile: File,
+        outputFile: File,
+        signerName: String,
+        signature: SignatureImage,
+        limits: SignLimits = SignLimits.DEFAULT,
+    ): SignFileResult = withDocumentFile(inputFile, signerName, limits) { doc ->
+        val pages = processDocument(doc, signerName, signature)
+        val placeholderCount = pages.sumOf { it.decisions.size }
+        if (placeholderCount > 0) {
+            doc.save(outputFile)
+        }
+        SignFileResult(placeholderCount, pages.size)
     }
 
     /**
@@ -99,32 +141,38 @@ object Pipeline {
         signerName: String,
         signature: SignatureImage,
         limits: SignLimits = SignLimits.DEFAULT,
-    ): PreviewResult = withDocument(pdfBytes, signerName, limits) { doc ->
-        val pages = mutableListOf<PagePreview>()
-        for (pageIndex in 0 until doc.numberOfPages) {
-            val page = doc.getPage(pageIndex)
-            val analysis = analyzePage(page, signerName, signature) ?: continue
-            pages += PagePreview(
-                page = pageIndex + 1,
-                pageSize = analysis.pageSize,
-                rotation = analysis.rotation,
-                placeholders = analysis.decisions.map {
-                    PreviewPlaceholder(it.ph, it.imageRect)
-                },
-            )
-        }
-        PreviewResult(doc.numberOfPages, pages)
+    ): PreviewResult = withDocumentBytes(pdfBytes, signerName, limits) { doc ->
+        val blueprints = buildPreviewBlueprints(doc, cancelled = { false })
+        PreviewSession(doc.numberOfPages, limits, blueprints).resolve(signerName, signature)
     }
 
     /**
-     * Shared input validation + load + error mapping for [processPdf] and
-     * [analyzePdf]: size / header / signer-name length before parsing, page
-     * count before any page work, parse failures as [SignException.Corrupt]
-     * and everything else as [SignException.EngineFailure].
+     * Parse [pdfBytes] once and return a reusable [PreviewSession]. The
+     * session keeps only placeholder-page text blocks; name/signature edits
+     * call [PreviewSession.resolve] without reopening the PDF.
      */
-    private fun <T> withDocument(
+    fun preparePreview(
         pdfBytes: ByteArray,
-        signerName: String,
+        limits: SignLimits = SignLimits.DEFAULT,
+        cancelled: () -> Boolean = { false },
+    ): PreviewSession = withDocumentBytes(pdfBytes, null, limits) { doc ->
+        PreviewSession(doc.numberOfPages, limits, buildPreviewBlueprints(doc, cancelled))
+    }
+
+    /** File-based variant of [preparePreview] (temp-file stream cache). */
+    fun preparePreview(
+        inputFile: File,
+        limits: SignLimits = SignLimits.DEFAULT,
+        cancelled: () -> Boolean = { false },
+    ): PreviewSession = withDocumentFile(inputFile, null, limits) { doc ->
+        PreviewSession(doc.numberOfPages, limits, buildPreviewBlueprints(doc, cancelled))
+    }
+
+    // ---------------------------------------------------------- validation
+
+    private fun <T> withDocumentBytes(
+        pdfBytes: ByteArray,
+        signerName: String?,
         limits: SignLimits,
         block: (PDDocument) -> T,
     ): T {
@@ -132,24 +180,69 @@ object Pipeline {
             throw SignException.TooLarge(pdfBytes.size.toLong(), limits.maxInputBytes)
         }
         if (!hasPdfHeader(pdfBytes)) throw SignException.NotAPdf()
-        if (signerName.length > limits.maxSignerNameChars) {
-            throw SignException.InvalidSignerName(signerName.length, limits.maxSignerNameChars)
-        }
+        validateSignerName(signerName, limits)
         val doc = try {
             Loader.loadPDF(pdfBytes)
+        } catch (e: OutOfMemoryError) {
+            throw e
         } catch (e: Exception) {
             throw SignException.Corrupt(e)
+        } catch (e: Throwable) {
+            throw SignException.Corrupt(e)
         }
+        return runDocument(doc, limits, block)
+    }
+
+    private fun <T> withDocumentFile(
+        inputFile: File,
+        signerName: String?,
+        limits: SignLimits,
+        block: (PDDocument) -> T,
+    ): T {
+        if (inputFile.length() > limits.maxInputBytes) {
+            throw SignException.TooLarge(inputFile.length(), limits.maxInputBytes)
+        }
+        if (!hasPdfHeader(inputFile)) throw SignException.NotAPdf()
+        validateSignerName(signerName, limits)
+        val doc = try {
+            Loader.loadPDF(inputFile, IOUtils.createTempFileOnlyStreamCache())
+        } catch (e: OutOfMemoryError) {
+            throw e
+        } catch (e: Exception) {
+            throw SignException.Corrupt(e)
+        } catch (e: Throwable) {
+            throw SignException.Corrupt(e)
+        }
+        return runDocument(doc, limits, block)
+    }
+
+    private fun validateSignerName(signerName: String?, limits: SignLimits) {
+        if (signerName != null && signerName.length > limits.maxSignerNameChars) {
+            throw SignException.InvalidSignerName(signerName.length, limits.maxSignerNameChars)
+        }
+    }
+
+    private fun <T> runDocument(
+        doc: PDDocument,
+        limits: SignLimits,
+        block: (PDDocument) -> T,
+    ): T {
         return try {
-            doc.use {
-                if (doc.numberOfPages > limits.maxPages) {
-                    throw SignException.TooManyPages(doc.numberOfPages, limits.maxPages)
+            doc.use { d ->
+                if (d.numberOfPages > limits.maxPages) {
+                    throw SignException.TooManyPages(d.numberOfPages, limits.maxPages)
                 }
-                block(doc)
+                block(d)
             }
         } catch (e: SignException) {
             throw e
-        } catch (e: Exception) {
+        } catch (e: OutOfMemoryError) {
+            throw e
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            // Includes StackOverflowError and other parser failures on
+            // hostile input: surface one file failure, not a process crash.
             throw SignException.EngineFailure(e)
         }
     }
@@ -160,6 +253,64 @@ object Pipeline {
             bytes[0] == '%'.code.toByte() && bytes[1] == 'P'.code.toByte() &&
             bytes[2] == 'D'.code.toByte() && bytes[3] == 'F'.code.toByte() &&
             bytes[4] == '-'.code.toByte()
+
+    private fun hasPdfHeader(file: File): Boolean = try {
+        FileInputStream(file).use { ins ->
+            val head = ByteArray(5)
+            var off = 0
+            while (off < 5) {
+                val n = ins.read(head, off, 5 - off)
+                if (n < 0) break
+                if (n == 0) break
+                off += n
+            }
+            off == 5 && String(head, Charsets.US_ASCII) == "%PDF-"
+        }
+    } catch (e: IOException) {
+        false
+    }
+
+    // ------------------------------------------------------------- preview
+
+    private fun buildPreviewBlueprints(
+        doc: PDDocument,
+        cancelled: () -> Boolean,
+    ): List<PreviewBlueprint> {
+        val blueprints = mutableListOf<PreviewBlueprint>()
+        for (pageIndex in 0 until doc.numberOfPages) {
+            if (cancelled()) throw CancellationException("Preview cancelled")
+            val bp = extractBlueprint(doc.getPage(pageIndex), pageIndex + 1) ?: continue
+            blueprints += bp
+        }
+        return blueprints
+    }
+
+    /**
+     * Extract the name/signature-independent parts of one page. Returns null
+     * when the page has no placeholders (preview/signing skip it).
+     */
+    private fun extractBlueprint(page: PDPage, pageNumber: Int): PreviewBlueprint? {
+        val extractor = StreamOrderExtractor()
+        extractor.processPage(page)
+        val rawBlocks = MuPdfGrouper.group(extractor.chars)
+
+        val phRects = TextSearch.search(rawBlocks, PLACEHOLDER)
+        if (phRects.isEmpty()) return null
+
+        val layout = PageLayout.fromRaw(rawBlocks)
+        val allTextRects = layout.blocks.flatMap { b -> b.lines.map { it.rect } }
+        val rawRot = ((page.rotation % 360) + 360) % 360
+        val rotation = if (rawRot % 90 == 0) rawRot else 0
+        return PreviewBlueprint(
+            page = pageNumber,
+            pageSize = page.cropBox.width to page.cropBox.height,
+            rotation = rotation,
+            rawBlocks = rawBlocks,
+            layout = layout,
+            placeholderRects = phRects,
+            allTextRects = allTextRects,
+        )
+    }
 
     /** Per-page search + layout + decision chain, shared by sign and preview. */
     private class PageAnalysis(
@@ -177,23 +328,31 @@ object Pipeline {
         signerName: String,
         signature: SignatureImage,
     ): PageAnalysis? {
-        val extractor = StreamOrderExtractor()
-        extractor.processPage(page)
-        val rawBlocks = MuPdfGrouper.group(extractor.chars)
+        val bp = extractBlueprint(page, 0) ?: return null
+        val nameRects = TextSearch.search(bp.rawBlocks, signerName)
+        val decisions = computeDecisions(bp, nameRects, signature)
+        return PageAnalysis(
+            pageSize = bp.pageSize,
+            rotation = bp.rotation,
+            blocks = bp.layout.blocks,
+            placeholderRects = bp.placeholderRects,
+            nameRects = nameRects,
+            decisions = decisions,
+        )
+    }
 
-        val phRects = TextSearch.search(rawBlocks, PLACEHOLDER)
-        if (phRects.isEmpty()) return null
-
-        val layout = PageLayout.fromRaw(rawBlocks)
-        val nameRects = TextSearch.search(rawBlocks, signerName)
-        val allTextRects = layout.blocks.flatMap { b -> b.lines.map { it.rect } }
-
+    /** Runs the decision chain for one page's placeholders. */
+    internal fun computeDecisions(
+        bp: PreviewBlueprint,
+        nameRects: List<PdfRect>,
+        signature: SignatureImage,
+    ): List<PlaceholderDecision> {
         val decisions = mutableListOf<PlaceholderDecision>()
-        for (ph in phRects) {
-            val spaceAbove = SpaceFinder.findSpaceAbovePlaceholder(ph, allTextRects)
-            val spaceBelow = SpaceFinder.findSpaceBelowPlaceholder(ph, allTextRects)
+        for (ph in bp.placeholderRects) {
+            val spaceAbove = SpaceFinder.findSpaceAbovePlaceholder(ph, bp.allTextRects)
+            val spaceBelow = SpaceFinder.findSpaceBelowPlaceholder(ph, bp.allTextRects)
             val nameRect = SpaceFinder.findNearestRectBelow(ph, nameRects)
-            val textAboveRect = SpaceFinder.findNearestRectAbove(ph, allTextRects)
+            val textAboveRect = SpaceFinder.findNearestRectAbove(ph, bp.allTextRects)
 
             val spaceRect: PdfRect? = when {
                 spaceAbove != null && spaceBelow != null ->
@@ -217,7 +376,7 @@ object Pipeline {
             val (imgWidth, imgHeight) = Dimensions.computeImgDimensions(
                 ph, spaceRect, signature.aspectRatio, upperBoundary, lowerBoundary,
             )
-            val alignment = layout.getAlignmentBlock(ph)
+            val alignment = bp.layout.getAlignmentBlock(ph)
             val imageRect = Position.computeSignaturePosition(
                 ph, spaceRect, alignment, imgWidth, imgHeight,
                 nameRect, upperBoundary, lowerBoundary,
@@ -228,24 +387,16 @@ object Pipeline {
                 alignment, imageRect,
             )
         }
-
-        val rawRot = ((page.rotation % 360) + 360) % 360
-        val rotation = if (rawRot % 90 == 0) rawRot else 0
-        return PageAnalysis(
-            pageSize = page.cropBox.width to page.cropBox.height,
-            rotation = rotation,
-            blocks = layout.blocks,
-            placeholderRects = phRects,
-            nameRects = nameRects,
-            decisions = decisions,
-        )
+        return decisions
     }
+
+    // ------------------------------------------------------------- signing
 
     private fun processDocument(
         doc: PDDocument,
         signerName: String,
         signature: SignatureImage,
-    ): SignResult {
+    ): List<PageResult> {
         Sanitizer.stripActiveContent(doc)
         val pageResults = mutableListOf<PageResult>()
         var signatureXObject: PDImageXObject? = null // one per document
@@ -257,6 +408,7 @@ object Pipeline {
             // the page — before any of our content is appended
             // (setContents replaces the whole /Contents array).
             stripPlaceholders(doc, page)
+            verifyPlaceholdersRemoved(page)
 
             // --- mutation (writer.py): fill + image -------------
             // One appended content stream and one shared image XObject
@@ -276,10 +428,7 @@ object Pipeline {
                 decisions = analysis.decisions,
             )
         }
-
-        val out = ByteArrayOutputStream()
-        doc.save(out)
-        return SignResult(out.toByteArray(), pageResults)
+        return pageResults
     }
 
     /**
@@ -329,24 +478,64 @@ object Pipeline {
     }
 
     /**
+     * Fail closed if the placeholder text is still extractable after
+     * surgery (e.g. split across separate `Tj` operators or inside a Form
+     * XObject that ContentSurgery does not rewrite). A white rectangle
+     * would hide it visually but leave it in the text layer.
+     */
+    private fun verifyPlaceholdersRemoved(page: PDPage) {
+        val extractor = StreamOrderExtractor()
+        extractor.processPage(page)
+        val remaining = TextSearch.search(MuPdfGrouper.group(extractor.chars), PLACEHOLDER)
+        if (remaining.isNotEmpty()) {
+            throw SignException.PlaceholderRemovalFailed()
+        }
+    }
+
+    /**
      * Decoded (decompressed) content of a page — concatenated when /Contents
      * is an array. Array elements arrive as `COSObject` wrappers after a
      * reload, so they must be resolved with `getObject(i)`; the raw `get(i)`
      * returns the wrapper and every stream would be silently skipped.
+     * Decoded size is capped to bound decompression bombs.
      */
     private fun readPageContents(page: PDPage): ByteArray? {
         val item = page.cosObject.getDictionaryObject(COSName.CONTENTS) ?: return null
         return when (item) {
-            is COSStream -> item.createInputStream().use { it.readBytes() }
+            is COSStream -> readStreamBounded(item)
             is COSArray -> {
                 val out = ByteArrayOutputStream()
                 for (i in 0 until item.size()) {
                     val s = item.getObject(i) as? COSStream ?: continue
-                    s.createInputStream().use { it.copyTo(out) }
+                    s.createInputStream().use { copyBounded(it, out) }
                 }
                 out.toByteArray()
             }
             else -> null
+        }
+    }
+
+    private fun readStreamBounded(stream: COSStream): ByteArray {
+        val out = ByteArrayOutputStream()
+        stream.createInputStream().use { copyBounded(it, out) }
+        return out.toByteArray()
+    }
+
+    private fun copyBounded(input: InputStream, out: ByteArrayOutputStream) {
+        val buf = ByteArray(64 * 1024)
+        var zeroReads = 0
+        while (true) {
+            val n = input.read(buf)
+            if (n < 0) break
+            if (n == 0) {
+                if (++zeroReads > 8) throw IOException("Could not read page content")
+                continue
+            }
+            zeroReads = 0
+            if (out.size().toLong() + n > MAX_PAGE_CONTENT_BYTES) {
+                throw IOException("Page content stream is too large")
+            }
+            out.write(buf, 0, n)
         }
     }
 

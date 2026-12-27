@@ -1,6 +1,6 @@
 # Plan: Offline Android PDF Signer
 
-> Status: M0–M5 complete (Dec 2026). Created after requirement assessment.
+> Status: M0–M6 complete (Dec 2026); release prep (R8/signing config, CI) remains. Created after requirement assessment.
 
 ## Decisions
 
@@ -77,6 +77,7 @@ Unused on mobile: `cli/`, `web/` (auth, ratelimit, session), `deploy/`.
 | **M3** ✅ | Compose UI: pick → signature → name → sign → save/share — see M3 findings below | 3–5 days |
 | **M4** ✅ | Preview overlays + multi-file batch with progress and ZIP export — see M4 findings below | 2–3 days |
 | **M5** ✅ | Polish: stored signature, error states, icon/splash, OSS-license notice, README section — see M5 findings below | 1–2 days |
+| **M6** ✅ | Hardening, bugfixes, performance pass: sanitizer/engine fail-closed fixes, app concurrency/robustness, share/security polish, preview caching, tests — see M6 findings below | 1–2 days |
 
 ## M1 findings (Dec 2026) — spike PASSED on device
 
@@ -425,6 +426,77 @@ restores on cold start (IO), saves on successful pick/capture, exposes
 `signatureStored` for the UI caption, and `clearSignature()` deletes the
 encrypted copy. Share chooser launch now catches `ActivityNotFoundException`
 and reports an error banner instead of crashing.
+
+## M6 findings (Dec 2026) — hardening pass PASSED on device
+
+**Gate result:** `./gradlew build` green — **72 JVM tests** (55 engine + 17
+app), 0 failures, lint clean, debug + release APKs; on-device E2E on the API
+36 emulator (`-gpu guest`) through the new file-based pipeline.
+
+**Engine hardening (S1–S5):**
+- `Sanitizer.kt` now whitelists only benign `/GoTo` and `/URI` actions
+  (strips `/Launch`, `/SubmitForm`, `/ImportData`, `/GoToR`, and any other
+  action including `/Next` chains), removes `/Names /JavaScript` **and**
+  `/Names /EmbeddedFiles`, `/AcroForm /XFA`, outline `/A`+`/AA` actions, and
+  RichMedia annotations. Field `/Kids` and outline traversal are iterative
+  with identity-based visited sets, so cyclic or shared dictionaries cannot
+  cause exponential work or stack overflow.
+- `ContentSurgery.kt` preserves the line/spacing semantics of `'` and `"`
+  text operators, escapes CR/LF/control bytes when re-encoding literal
+  strings, and strengthens inline-image `EI` lookahead so binary image data
+  cannot be mistaken for an operator boundary.
+- `Pipeline.kt` verifies after surgery that `{{SIGNATURE}}` no longer
+  extracts (fail-closed `SignException.PlaceholderRemovalFailed`), guards
+  `Throwable`/OOM/cancellation paths, bounds content-stream reads, adds
+  `processPdfToFile` (temp-file-backed PDFBox `ScratchFile` cache) and
+  `preparePreview(File)` byte/file variants.
+- `Preview.kt` adds reusable `PreviewSession`/`PreviewBlueprint`: one parsed
+  document is reused across signer-name/signature changes, while extraction
+  never mutates blueprint blocks.
+
+**App concurrency / robustness (B1–B9, P1–P5):**
+- `SignViewModel`: loading flags + sequence guards for stale PDF/signature
+  loads; single-thread preview and signature-store dispatchers; cancellation
+  is rethrown instead of reported as failure; camera cleanup and
+  `onCameraUnavailable`; persistable URI grants are not kept; signing uses the
+  file-based pipeline; captured-file cache cleanup removes stale `captures`,
+  `work`, `outputs`, and `preview` files; `openDestination` falls back when
+  no viewer handles the URI; restore applies once even if PDFs are loading;
+  `createCaptureUri` respects busy state.
+- `PreviewLoader`: reusable `PreviewSession` + in-memory bitmap cache,
+  serialized preview work, stale temp cleanup, `MAX_RENDER_DIM = 800`,
+  dedicated OOM message, cancellation checked before temp-file writes and
+  `clearCache()` on ViewModel clear/selection reset.
+- `DocumentIo`: bounded copy-to-file and loop header reads with zero-read
+  guards; `InputRules`: UTF-8 byte-aware filename clamping and failure
+  messages; `SignatureLoader.encodeForStorage` stores a compact opaque PNG
+  (alpha is recomputed identically on restore); `SignatureStore` caps
+  base64 input length (4 MiB image cap), uses `commit()`, and runs on the IO
+  dispatcher.
+- Share uses `ClipData` (grantable URI) and catches camera launcher
+  `ActivityNotFoundException`; manifest sets `allowBackup="false"` and
+  `fullBackupContent="false"` so the encrypted signature store is never
+  backed up.
+
+**Tests added:** sanitizer expanded active-content/cycle cases, quote
+operator + CR/LF escaping + inline-image `EI` cases, placeholder-inside-Form-
+XObject fail-closed, bounded input guards, `processPdfToFile`, file-based
+`preparePreview(File)`/cancellation, filename UTF-8 byte clamping. README
+Android section documents visual-only signatures (not PAdES), live-text
+placeholder/content-surgery limits, rotated-page extraction limitation, and
+input caps.
+
+**On-device verification (API 36 emulator):** picked `mukid_signature.png`
+via Photo Picker → encrypted store saved + restored after force-stop;
+selected all 4 `input/mukid` fixtures (including one without placeholder),
+typed `Mukid bin Mukiyo` → preview rendered the first placeholder page with
+orange placeholder + blue signature overlay; signing reported **Signed 3 of 4
+PDFs** (no-placeholder PDF skipped), preview rects/status correct; **Save ZIP**
+wrote `signed_pdfs.zip` (3 files) and **Share ZIP** opened the system chooser.
+Pulled ZIP outputs match the Python reference pipeline: page counts/images
+preserved, `{{SIGNATURE}}` removed, rendered diff **0.01–0.23%** (anti-aliased
+edges / Base-14 font metric differences). File-based signing exercised the
+temp-file PDFBox stream cache on Android with no crash or OOM.
 
 ## Key risks & mitigations
 

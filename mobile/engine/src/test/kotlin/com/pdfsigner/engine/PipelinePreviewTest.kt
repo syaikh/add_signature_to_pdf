@@ -128,6 +128,37 @@ class PipelinePreviewTest {
     }
 
     @Test
+    fun previewSessionReusesParsedDocumentAcrossNamesAndSignatures() {
+        val pdf = placeholderPdf()
+        val session = Pipeline.preparePreview(pdf)
+        assertEquals(Pipeline.analyzePdf(pdf, "Alice", signature), session.resolve("Alice", signature))
+        assertEquals(Pipeline.analyzePdf(pdf, "Bob", signature), session.resolve("Bob", signature))
+        assertThrows(SignException.InvalidSignerName::class.java) {
+            session.resolve("x".repeat(201), signature)
+        }
+    }
+
+    @Test
+    fun filePreviewSessionMatchesBytesSession() {
+        val dir = File(System.getProperty("java.io.tmpdir"), "pdfsigner-preview-${System.nanoTime()}")
+        assertTrue(dir.mkdirs())
+        try {
+            val pdf = placeholderPdf()
+            val file = File(dir, "preview.pdf").apply { writeBytes(pdf) }
+            val session = Pipeline.preparePreview(file)
+            assertEquals(
+                Pipeline.analyzePdf(pdf, "Alice", signature),
+                session.resolve("Alice", signature),
+            )
+            assertThrows(java.util.concurrent.CancellationException::class.java) {
+                Pipeline.preparePreview(pdf, cancelled = { true })
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
     fun analyzeEnforcesSameInputGuards() {
         val pdf = blankPdf(pages = 2)
         assertThrows(SignException.NotAPdf::class.java) {

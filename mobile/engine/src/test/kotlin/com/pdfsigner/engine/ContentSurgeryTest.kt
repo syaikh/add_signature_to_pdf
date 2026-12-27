@@ -138,6 +138,57 @@ class ContentSurgeryTest {
         assertTrue(out, out.contains("A"))
     }
 
+    // --- quote operators preserve line/word/char spacing (B1) -------------
+
+    @Test
+    fun singleQuoteOperatorPreservesLineMove() {
+        val out = strip("/F1 12 Tf (Hello {{SIGNATURE}}) '")
+        assertFalse(out, out.contains("{{SIGNATURE}}"))
+        assertTrue(out, out.contains("T* ["))
+        assertTrue(out, out.endsWith("] TJ"))
+        assertFalse(out, out.contains("'"))
+    }
+
+    @Test
+    fun doubleQuoteOperatorPreservesSpacingOperands() {
+        val out = strip("/F1 12 Tf 2 1 (Hello {{SIGNATURE}}) \"")
+        assertFalse(out, out.contains("{{SIGNATURE}}"))
+        assertTrue(out, out.contains("2 Tw 1 Tc T* ["))
+        assertFalse(out, out.contains("\""))
+    }
+
+    @Test
+    fun emptyQuotePlaceholderKeepsOperatorsAndOperands() {
+        assertEquals("/F1 12 Tf () '", strip("/F1 12 Tf ({{SIGNATURE}}) '"))
+        assertEquals(
+            "/F1 12 Tf 2 1 () \"",
+            strip("/F1 12 Tf 2 1 ({{SIGNATURE}}) \""),
+        )
+    }
+
+    // --- re-encoding / tokenizer edges (B9) -------------------------------
+
+    @Test
+    fun literalReencodeEscapesRawLineBreaksAndControls() {
+        val out = strip("/F1 12 Tf (a\nb{{SIGNATURE}}\u0001) Tj")
+        assertFalse(out, out.contains("{{SIGNATURE}}"))
+        assertTrue(out, out.contains("\\n"))
+        assertTrue(out, out.contains("\\001"))
+        assertFalse("raw newline must not remain in literal", out.contains("\n"))
+    }
+
+    @Test
+    fun inlineImageFalseEiInsideBinaryDataDoesNotCorruptData() {
+        // The binary image data contains a fake " EI " followed by a fake
+        // text-showing operator; the real terminator is the later " EI Q".
+        val content = "/F1 12 Tf ({{SIGNATURE}}) Tj q BI /W 1 /H 1 /BPC 8 /CS /G " +
+            "ID \u0000 EI ({{SIGNATURE}}) Tj \u0001 EI Q"
+        val out = strip(content)
+        // Original text placeholder stripped, binary copy preserved untouched.
+        assertEquals(1, Regex(Regex.escape("{{SIGNATURE}}")).findAll(out).count())
+        assertTrue(out, out.contains("({{SIGNATURE}}) Tj \u0001 EI Q"))
+    }
+
     // --- contract ----------------------------------------------------------
 
     @Test

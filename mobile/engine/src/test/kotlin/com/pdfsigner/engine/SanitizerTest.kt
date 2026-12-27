@@ -158,10 +158,112 @@ class SanitizerTest {
         }
 
         // Placeholder removal / signing still works.
-        val text = org.apache.pdfbox.text.PDFTextStripper().getText(
-            Loader.loadPDF(result.outputPdf).use { it },
-        )
+        val text = Loader.loadPDF(result.outputPdf).use { doc ->
+            org.apache.pdfbox.text.PDFTextStripper().getText(doc)
+        }
         assertFalse(text.contains("SIGNATURE"))
+    }
+
+    @Test(timeout = 5000)
+    fun stripsExpandedActiveContentAndSurvivesFieldCycles() {
+        PDDocument().use { doc ->
+            val page = PDPage()
+            doc.addPage(page)
+            val catalog = doc.documentCatalog.cosObject
+            val subtypeName = COSName.getPDFName("Subtype")
+            val embeddedName = COSName.getPDFName("EmbeddedFiles")
+            val xfaName = COSName.getPDFName("XFA")
+            val outlinesName = COSName.getPDFName("Outlines")
+            val firstName = COSName.getPDFName("First")
+            val nextName = COSName.getPDFName("Next")
+            val annotsName = COSName.getPDFName("Annots")
+
+            fun action(kind: String) = COSDictionary().apply {
+                setItem(sName, COSName.getPDFName(kind))
+            }
+            val launch = action("Launch")
+            val submit = action("SubmitForm")
+            val uri = action("URI")
+
+            // Catalog name trees: JavaScript + EmbeddedFiles.
+            val names = COSDictionary()
+            names.setItem(jsName, COSDictionary())
+            names.setItem(embeddedName, COSDictionary())
+            catalog.setItem(namesName, names)
+
+            // AcroForm XFA + cyclic field /Kids with an active action.
+            val field = COSDictionary()
+            val kids = COSArray()
+            kids.add(field)
+            kids.add(field)
+            field.setItem(COSName.getPDFName("Kids"), kids)
+            field.setItem(aName, launch)
+            field.setItem(aaName, COSDictionary())
+            val fields = COSArray()
+            fields.add(field)
+            val acroForm = COSDictionary()
+            acroForm.setItem(xfaName, COSString("xfa-data"))
+            acroForm.setItem(fieldsName, fields)
+            catalog.setItem(acroFormName, acroForm)
+
+            // Outlines with Launch + SubmitForm actions and AA.
+            val child = COSDictionary().apply {
+                setItem(aName, submit)
+                setItem(aaName, COSDictionary())
+            }
+            val first = COSDictionary().apply {
+                setItem(aName, launch)
+                setItem(aaName, COSDictionary())
+                setItem(nextName, child)
+            }
+            val outlines = COSDictionary().apply { setItem(firstName, first) }
+            catalog.setItem(outlinesName, outlines)
+
+            // Annotations: RichMedia removed, Launch/SubmitForm stripped,
+            // benign URI link preserved.
+            val richMedia = COSDictionary().apply {
+                setItem(subtypeName, COSName.getPDFName("RichMedia"))
+            }
+            val launchLink = COSDictionary().apply {
+                setItem(subtypeName, COSName.getPDFName("Link"))
+                setItem(aName, launch)
+            }
+            val submitLink = COSDictionary().apply {
+                setItem(subtypeName, COSName.getPDFName("Link"))
+                setItem(aName, submit)
+            }
+            val uriLink = COSDictionary().apply {
+                setItem(subtypeName, COSName.getPDFName("Link"))
+                setItem(aName, uri)
+            }
+            val annots = COSArray()
+            annots.add(richMedia)
+            annots.add(launchLink)
+            annots.add(submitLink)
+            annots.add(uriLink)
+            page.cosObject.setItem(annotsName, annots)
+
+            Sanitizer.stripActiveContent(doc)
+
+            val strippedNames = catalog.getDictionaryObject(namesName) as COSDictionary
+            assertNull("Names/JavaScript", strippedNames.getDictionaryObject(jsName))
+            assertNull("Names/EmbeddedFiles", strippedNames.getDictionaryObject(embeddedName))
+            val strippedAcro = catalog.getDictionaryObject(acroFormName) as COSDictionary
+            assertNull("AcroForm/XFA", strippedAcro.getDictionaryObject(xfaName))
+            assertNull("field A", field.getDictionaryObject(aName))
+            assertNull("field AA", field.getDictionaryObject(aaName))
+            assertNull("outline first A", first.getDictionaryObject(aName))
+            assertNull("outline first AA", first.getDictionaryObject(aaName))
+            assertNull("outline child A", child.getDictionaryObject(aName))
+            assertNull("outline child AA", child.getDictionaryObject(aaName))
+
+            val remainingAnnots = page.cosObject.getDictionaryObject(annotsName) as COSArray
+            assertEquals("RichMedia annotation removed", 3, remainingAnnots.size())
+            assertNull("launch link A", launchLink.getDictionaryObject(aName))
+            assertNull("submit link A", submitLink.getDictionaryObject(aName))
+            val keptAction = uriLink.getDictionaryObject(aName) as COSDictionary
+            assertEquals("URI", (keptAction.getDictionaryObject(sName) as COSName).name)
+        }
     }
 
     @Test

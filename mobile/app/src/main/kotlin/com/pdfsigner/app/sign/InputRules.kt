@@ -43,28 +43,77 @@ object InputRules {
         return safe.ifEmpty { "document" }
     }
 
+    /** Android's filesystem name limit is 255 UTF-8 bytes, not characters. */
+    private const val MAX_FILENAME_BYTES = 255
+    private const val SIGNED_SUFFIX = "_signed.pdf"
+
     /** `<name>.pdf` → `<safe name>_signed.pdf` (web `process_signing_request`). */
     fun signedFileName(displayName: String?): String {
         val safe = sanitizeFilename(displayName)
-        return secureFilenameForDownload(safe.replace(".pdf", "") + "_signed.pdf")
+        val name = secureFilenameForDownload(safe.replace(".pdf", "") + "_signed.pdf")
+        if (utf8Length(name) <= MAX_FILENAME_BYTES) return name
+        // Keep `_signed.pdf`; only clamp names that would exceed the fs limit.
+        if (name.endsWith(SIGNED_SUFFIX)) {
+            val stem = name.removeSuffix(SIGNED_SUFFIX)
+            val budget = MAX_FILENAME_BYTES - utf8Length(SIGNED_SUFFIX)
+            val clamped = truncateUtf8(stem, budget).trimEnd(' ', '.')
+            return clamped.ifEmpty { "document" } + SIGNED_SUFFIX
+        }
+        return clampWithExtension(name)
     }
 
     /**
      * Deduplicates batch output names case-insensitively (`Foo_signed.pdf`,
      * `foo_signed_2.pdf`, …) and records the chosen name in [usedLowercase].
-     * Prevents ZIP entry collisions on case-insensitive extractors.
+     * Prevents ZIP entry collisions on case-insensitive extractors, and
+     * keeps the `_N` suffix/ext within Android's 255-byte filename limit.
      */
     fun uniqueFileName(preferred: String, usedLowercase: MutableSet<String>): String {
-        var candidate = preferred
+        val base = clampWithExtension(preferred)
+        var candidate = base
         var n = 2
         while (!usedLowercase.add(candidate.lowercase(Locale.US))) {
-            val dot = preferred.lastIndexOf('.')
-            val stem = if (dot > 0) preferred.substring(0, dot) else preferred
-            val ext = if (dot > 0) preferred.substring(dot) else ""
-            candidate = "${stem}_$n$ext"
+            val dot = base.lastIndexOf('.')
+            val stem = if (dot > 0) base.substring(0, dot) else base
+            val ext = if (dot > 0) base.substring(dot) else ""
+            val suffix = "_$n"
+            val stemBudget = MAX_FILENAME_BYTES - utf8Length(suffix) - utf8Length(ext)
+            val clampedStem = truncateUtf8(stem, maxOf(1, stemBudget)).trimEnd(' ', '.')
+            candidate = (clampedStem.ifEmpty { "document" }) + suffix + ext
             n++
         }
         return candidate
+    }
+
+    private fun utf8Length(value: String): Int = value.toByteArray(Charsets.UTF_8).size
+
+    private fun truncateUtf8(value: String, maxBytes: Int): String {
+        if (maxBytes <= 0) return ""
+        if (utf8Length(value) <= maxBytes) return value
+        val sb = StringBuilder()
+        var bytes = 0
+        var i = 0
+        while (i < value.length) {
+            val cp = value.codePointAt(i)
+            val piece = String(Character.toChars(cp))
+            val len = utf8Length(piece)
+            if (bytes + len > maxBytes) break
+            sb.append(piece)
+            bytes += len
+            i += Character.charCount(cp)
+        }
+        return sb.toString()
+    }
+
+    private fun clampWithExtension(name: String): String {
+        if (utf8Length(name) <= MAX_FILENAME_BYTES) return name
+        val dot = name.lastIndexOf('.')
+        val ext = if (dot > 0) name.substring(dot) else ""
+        val extLen = utf8Length(ext)
+        if (extLen >= MAX_FILENAME_BYTES) return truncateUtf8(name, MAX_FILENAME_BYTES)
+        val stem = if (dot > 0) name.substring(0, dot) else name
+        val clamped = truncateUtf8(stem, MAX_FILENAME_BYTES - extLen).trimEnd(' ', '.')
+        return clamped.ifEmpty { "document" } + ext
     }
 
     /** Same format as the web frontend's `formatSize`. */
@@ -88,6 +137,8 @@ object InputRules {
             "The signer name is too long (max ${e.limit} characters)."
         is SignException.Corrupt ->
             "Could not read this PDF — it may be damaged or password-protected."
+        is SignException.PlaceholderRemovalFailed ->
+            "Could not remove the {{SIGNATURE}} placeholder from this PDF."
         is SignException.EngineFailure ->
             "Signing failed. ${e.cause?.message?.takeIf { it.isNotBlank() } ?: "Unknown error."}"
         else -> "Signing failed: ${e.message ?: e.javaClass.simpleName}"

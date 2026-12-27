@@ -17,6 +17,11 @@ import javax.crypto.spec.GCMParameterSpec
  * SharedPreferences — the same guarantee as `EncryptedSharedPreferences`
  * without the deprecated Jetpack Security/Tink dependency.
  *
+ * The payload is the normalized PNG from [SignatureLoader.encodeForStorage]
+ * (not the original megabyte-sized source image), capped at [MAX_BYTES].
+ * Writes use [android.content.SharedPreferences.Editor.commit] on the IO
+ * thread so save/clear calls are durable and ordered.
+ *
  * Corrupted or undecryptable data (e.g. restored backup without the keystore
  * key) is cleared and treated as "no saved signature".
  */
@@ -35,8 +40,7 @@ internal class SignatureStore(context: Context) {
             val payload = SignatureEnvelope.encode(cipher.iv, ciphertext)
             prefs.edit()
                 .putString(KEY_PAYLOAD, Base64.getEncoder().encodeToString(payload))
-                .apply()
-            true
+                .commit()
         } catch (e: Exception) {
             false
         }
@@ -45,6 +49,10 @@ internal class SignatureStore(context: Context) {
     @Synchronized
     fun load(): ByteArray? {
         val encoded = prefs.getString(KEY_PAYLOAD, null) ?: return null
+        if (encoded.length > MAX_BASE64_CHARS) {
+            clear()
+            return null
+        }
         return try {
             val payload = Base64.getDecoder().decode(encoded)
             val (iv, ciphertext) = SignatureEnvelope.decode(payload)
@@ -59,7 +67,7 @@ internal class SignatureStore(context: Context) {
 
     @Synchronized
     fun clear() {
-        prefs.edit().remove(KEY_PAYLOAD).apply()
+        prefs.edit().remove(KEY_PAYLOAD).commit()
     }
 
     private fun getOrCreateKey(): SecretKey {
@@ -81,8 +89,11 @@ internal class SignatureStore(context: Context) {
     }
 
     companion object {
-        /** Read cap for persisting an original signature image. */
-        const val MAX_BYTES = 16L * 1024 * 1024
+        /** Cap for the normalized PNG payload persisted in SharedPreferences. */
+        const val MAX_BYTES = 4L * 1024 * 1024
+
+        /** Reject oversized saved strings before Base64-decoding them. */
+        private const val MAX_BASE64_CHARS = (((MAX_BYTES + 128) * 4) / 3 + 16).toInt()
 
         private const val PREFS_NAME = "signature_store"
         private const val KEY_PAYLOAD = "payload"

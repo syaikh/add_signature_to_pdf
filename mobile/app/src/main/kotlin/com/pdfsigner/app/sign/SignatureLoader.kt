@@ -3,6 +3,7 @@ package com.pdfsigner.app.sign
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import com.pdfsigner.engine.SignatureImage
+import java.io.ByteArrayOutputStream
 import java.io.InputStream
 
 /**
@@ -75,5 +76,39 @@ object SignatureLoader {
         }
         val preview = Bitmap.createBitmap(previewPixels, w, h, Bitmap.Config.ARGB_8888)
         return Result.Ok(signature, preview)
+    }
+
+    /**
+     * Encodes the normalized (downscaled) RGB pixels as an opaque PNG for
+     * encrypted persistence. Restoring it re-runs the white-background alpha
+     * extraction, yielding the same [SignatureImage]; storing this instead
+     * of the original source image keeps SharedPreferences small even if the
+     * picked photo/camera file was many megabytes.
+     */
+    fun encodeForStorage(signature: SignatureImage): ByteArray? {
+        return try {
+            val n = signature.width * signature.height
+            val rgb = signature.rgb
+            val pixels = IntArray(n) { i ->
+                val r = rgb[i * 3].toInt() and 0xFF
+                val g = rgb[i * 3 + 1].toInt() and 0xFF
+                val b = rgb[i * 3 + 2].toInt() and 0xFF
+                (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+            }
+            val bmp = Bitmap.createBitmap(
+                pixels, signature.width, signature.height, Bitmap.Config.ARGB_8888,
+            )
+            try {
+                val out = ByteArrayOutputStream()
+                if (!bmp.compress(Bitmap.CompressFormat.PNG, 100, out)) return null
+                out.toByteArray()
+            } finally {
+                bmp.recycle()
+            }
+        } catch (e: OutOfMemoryError) {
+            null
+        } catch (e: Exception) {
+            null
+        }
     }
 }

@@ -1,7 +1,6 @@
 package com.pdfsigner.app.sign
 
 import android.app.Application
-import android.content.Intent
 import android.graphics.Bitmap
 import android.net.Uri
 import android.provider.OpenableColumns
@@ -15,6 +14,7 @@ import com.pdfsigner.engine.SignatureImage
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -23,12 +23,13 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayInputStream
-import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
-import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
+import java.io.OutputStream
+import java.util.concurrent.Executors
+import kotlin.coroutines.coroutineContext
 
 /** A PDF chosen through SAF, shown in the form. */
 data class PickedPdf(
@@ -78,6 +79,8 @@ data class SignUiState(
     val signatureStored: Boolean = false,
     val signerName: String = "",
     val preview: PreviewState = PreviewState.Idle,
+    val loadingPdfs: Boolean = false,
+    val loadingSignature: Boolean = false,
     val signing: Boolean = false,
     val progress: BatchProgress? = null,
     val items: List<BatchItem> = emptyList(),
@@ -89,15 +92,19 @@ data class SignUiState(
     val signedOutputs: List<SignedOutput>
         get() = items.mapNotNull { if (it.status == SignItemStatus.SIGNED) it.signed else null }
 
-    val inputEnabled: Boolean get() = !signing && !writing
+    val inputEnabled: Boolean
+        get() = !signing && !writing && !loadingPdfs && !loadingSignature
 }
 
 /**
  * M4 flow: pick one or more PDFs → signature → name → live preview →
  * batch sign with progress → save/share (single PDF or signed ZIP).
  *
- * Signing/preview/save/share all run on [Dispatchers.IO] with the engine's
- * input caps; per-file failures never abort the rest of a batch.
+ * Signing/preview/save/share all run off the main thread with the engine's
+ * input caps; per-file failures never abort the rest of a batch. Async
+ * pick/load operations are guarded by sequence numbers and a single worker
+ * for previews and signature-store writes so stale results cannot overwrite
+ * newer state or clear outputs mid-signing.
  */
 class SignViewModel(application: Application) : AndroidViewModel(application) {
 
@@ -111,71 +118,120 @@ class SignViewModel(application: Application) : AndroidViewModel(application) {
     private var pendingCapture: File? = null
     private var previewJob: Job? = null
     private var previewSeq = 0L
+    private var pdfPickJob: Job? = null
+    private var pdfPickSeq = 0L
+    private var signatureLoadJob: Job? = null
+    private var restoreJob: Job? = null
+    private var signatureSeq = 0L
+
+    // Serialize blocking preview work and signature-store writes. Preview
+    // cancellation checks happen inside the engine loop; store operations
+    // must execute in call order (clear then save, etc.).
+    private val previewDispatcher =
+        Executors.newSingleThreadExecutor { r ->
+            Thread(r, "pdfsigner-preview").apply { isDaemon = true }
+        }.asCoroutineDispatcher()
+    private val storeDispatcher =
+        Executors.newSingleThreadExecutor { r ->
+            Thread(r, "pdfsigner-signature-store").apply { isDaemon = true }
+        }.asCoroutineDispatcher()
 
     init {
+        cleanupStaleCache()
         restoreStoredSignature()
+    }
+
+    override fun onCleared() {
+        previewJob?.cancel()
+        signatureLoadJob?.cancel()
+        pdfPickJob?.cancel()
+        restoreJob?.cancel()
+        PreviewLoader.clearCache()
+        previewDispatcher.close()
+        storeDispatcher.close()
+        super.onCleared()
+    }
+
+    private fun cleanupStaleCache() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val cutoff = System.currentTimeMillis() - 60L * 60L * 1000L
+            val cache = getApplication<Application>().cacheDir
+            for (name in listOf("captures", "work", "outputs", "preview")) {
+                File(cache, name).listFiles()?.forEach { f ->
+                    if (f.isFile && f.lastModified() < cutoff) f.delete()
+                }
+            }
+        }
     }
 
     // ------------------------------------------------------------------ PDF
 
     /** Replaces the selection with [uris], keeping only validated PDFs. */
     fun onPdfsPicked(uris: List<Uri>) {
-        if (uris.isEmpty() || _state.value.signing || _state.value.writing) return
+        if (uris.isEmpty() || !_state.value.inputEnabled) return
         if (uris.size > InputRules.MAX_BATCH_FILES) {
             _state.update {
                 it.copy(error = "You can sign up to ${InputRules.MAX_BATCH_FILES} PDFs at once.")
             }
             return
         }
-        uris.forEach { uri ->
-            runCatching {
-                resolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            }
-        }
-        viewModelScope.launch {
-            val (accepted, rejected) = withContext(Dispatchers.IO) {
-                val valid = mutableListOf<PickedPdf>()
-                val bad = mutableListOf<String>()
-                for (uri in uris) {
-                    var label = uri.lastPathSegment?.substringAfterLast('/') ?: "file"
-                    try {
-                        val meta = readMeta(uri)
-                        label = meta.name
-                        val size = meta.sizeBytes
-                        if (size != null && size > limits.maxInputBytes) {
-                            throw SignException.TooLarge(size, limits.maxInputBytes)
+        pdfPickJob?.cancel()
+        val seq = ++pdfPickSeq
+        _state.update { it.copy(loadingPdfs = true, error = null) }
+        pdfPickJob = viewModelScope.launch {
+            try {
+                val (accepted, rejected) = withContext(Dispatchers.IO) {
+                    val valid = mutableListOf<PickedPdf>()
+                    val bad = mutableListOf<String>()
+                    for (uri in uris) {
+                        var label = uri.lastPathSegment?.substringAfterLast('/') ?: "file"
+                        try {
+                            val meta = readMeta(uri)
+                            label = meta.name
+                            val size = meta.sizeBytes
+                            if (size != null && size > limits.maxInputBytes) {
+                                throw SignException.TooLarge(size, limits.maxInputBytes)
+                            }
+                            if (!DocumentIo.hasPdfHeader(resolver, uri)) throw SignException.NotAPdf()
+                            valid += meta
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: SignException) {
+                            bad += "$label: ${InputRules.describeFailure(e)}"
+                        } catch (e: Exception) {
+                            bad += "$label: Could not open that file."
                         }
-                        if (!DocumentIo.hasPdfHeader(resolver, uri)) throw SignException.NotAPdf()
-                        valid += meta
-                    } catch (e: SignException) {
-                        bad += "$label: ${InputRules.describeFailure(e)}"
-                    } catch (e: Exception) {
-                        bad += "$label: Could not open that file."
                     }
+                    valid to bad
                 }
-                valid to bad
+                if (seq != pdfPickSeq) return@launch
+                val errorMsg = when {
+                    rejected.isEmpty() -> null
+                    accepted.isEmpty() -> rejected.joinToString("\n")
+                    else -> "Skipped — " + rejected.joinToString("; ")
+                }
+                if (accepted.isEmpty()) {
+                    _state.update { it.copy(error = errorMsg ?: "No PDFs selected.") }
+                    return@launch
+                }
+                clearOutputs()
+                PreviewLoader.clearCache()
+                _state.update { prev ->
+                    prev.copy(
+                        pdfs = accepted,
+                        items = emptyList(),
+                        progress = null,
+                        error = errorMsg,
+                        toast = null,
+                        shareRequest = null,
+                    )
+                }
+                schedulePreview(debounceMs = 0)
+            } finally {
+                if (seq == pdfPickSeq) {
+                    _state.update { it.copy(loadingPdfs = false) }
+                }
             }
-            val errorMsg = when {
-                rejected.isEmpty() -> null
-                accepted.isEmpty() -> rejected.joinToString("\n")
-                else -> "Skipped — " + rejected.joinToString("; ")
-            }
-            if (accepted.isEmpty()) {
-                _state.update { it.copy(error = errorMsg ?: "No PDFs selected.") }
-                return@launch
-            }
-            clearOutputs()
-            _state.update { prev ->
-                prev.copy(
-                    pdfs = accepted,
-                    items = emptyList(),
-                    progress = null,
-                    error = errorMsg,
-                    toast = null,
-                    shareRequest = null,
-                )
-            }
-            schedulePreview(debounceMs = 0)
         }
     }
 
@@ -185,6 +241,7 @@ class SignViewModel(application: Application) : AndroidViewModel(application) {
         val remaining = snapshot.pdfs.filterNot { it.uri == uri }
         if (remaining.size == snapshot.pdfs.size) return
         clearOutputs()
+        PreviewLoader.clearCache()
         _state.update {
             it.copy(
                 pdfs = remaining,
@@ -222,8 +279,9 @@ class SignViewModel(application: Application) : AndroidViewModel(application) {
 
     /** Restores the encrypted saved signature (if any) on cold start. */
     private fun restoreStoredSignature() {
-        viewModelScope.launch {
-            val restored = withContext(Dispatchers.IO) {
+        val seq = ++signatureSeq
+        restoreJob = viewModelScope.launch {
+            val restored = withContext(storeDispatcher) {
                 val bytes = signatureStore.load() ?: return@withContext null
                 val result = SignatureLoader.load { ByteArrayInputStream(bytes) }
                 if (result is SignatureLoader.Result.Ok) {
@@ -233,30 +291,35 @@ class SignViewModel(application: Application) : AndroidViewModel(application) {
                     null
                 }
             }
-            if (restored != null && _state.value.signature == null) {
+            if (restored != null &&
+                seq == signatureSeq &&
+                _state.value.signature == null
+            ) {
+                // Do not require inputEnabled here: a restore that finishes
+                // while PDFs are being validated should still apply.
                 applySignatureResult(restored, stored = true)
             }
         }
     }
 
     fun onImagePicked(uri: Uri) {
-        viewModelScope.launch {
-            val (result, stored) = withContext(Dispatchers.IO) {
-                loadSignatureSafely { resolver.openInputStream(uri) }
-            }
-            applySignatureResult(result, stored)
-        }
+        loadSignature(open = { resolver.openInputStream(uri) })
     }
 
     /** Creates a private cache file + content URI for `TakePicture`. */
     fun createCaptureUri(): Uri? {
+        if (!_state.value.inputEnabled) return null
         val app = getApplication<Application>()
+        pendingCapture?.delete()
+        pendingCapture = null
         return try {
             val dir = File(app.cacheDir, "captures").apply { mkdirs() }
             val file = File.createTempFile("signature_", ".jpg", dir)
             pendingCapture = file
             FileProvider.getUriForFile(app, "${app.packageName}.fileprovider", file)
-        } catch (e: IOException) {
+        } catch (e: Exception) {
+            pendingCapture?.delete()
+            pendingCapture = null
             _state.update { it.copy(error = "Could not start the camera.") }
             null
         }
@@ -269,54 +332,73 @@ class SignViewModel(application: Application) : AndroidViewModel(application) {
             file?.delete()
             return
         }
-        viewModelScope.launch {
-            val (result, stored) = withContext(Dispatchers.IO) {
-                try {
-                    loadSignatureSafely { FileInputStream(file) }
-                } finally {
-                    file.delete()
-                }
-            }
-            applySignatureResult(result, stored)
-        }
+        loadSignature(
+            open = { FileInputStream(file) },
+            cleanup = { file.delete() },
+        )
     }
 
-    /**
-     * Loads an image from [open] and, when it is small enough, persists the
-     * original bytes encrypted so the signature returns on next launch.
-     * Larger images still sign normally, they are just not stored.
-     */
-    private fun loadSignatureSafely(open: () -> InputStream?): Pair<SignatureLoader.Result, Boolean> = try {
-        val bytes = readBytesUpTo(open, SignatureStore.MAX_BYTES)
-        if (bytes == null) {
-            SignatureLoader.load(open) to false
-        } else {
-            val result = SignatureLoader.load { ByteArrayInputStream(bytes) }
-            val stored = result is SignatureLoader.Result.Ok && signatureStore.save(bytes)
-            result to stored
+    /** Called by the UI when no camera activity could be launched. */
+    fun onCameraUnavailable() {
+        pendingCapture?.delete()
+        pendingCapture = null
+        _state.update { it.copy(error = "No camera app available on this device.") }
+    }
+
+    private class DecodedSignature(
+        val result: SignatureLoader.Result,
+        val encodable: ByteArray?,
+    )
+
+    private fun decodeSignature(open: () -> InputStream?): DecodedSignature = try {
+        when (val result = SignatureLoader.load(open)) {
+            is SignatureLoader.Result.Ok -> DecodedSignature(
+                result,
+                SignatureLoader.encodeForStorage(result.signature),
+            )
+            is SignatureLoader.Result.Failed -> DecodedSignature(result, null)
         }
     } catch (e: OutOfMemoryError) {
-        SignatureLoader.Result.Failed("Image is too large to process.") to false
+        DecodedSignature(SignatureLoader.Result.Failed("Image is too large to process."), null)
     } catch (e: Exception) {
-        SignatureLoader.Result.Failed("Could not read the image.") to false
+        DecodedSignature(SignatureLoader.Result.Failed("Could not read the image."), null)
     }
 
-    /** Returns the stream bytes, or null when the stream is missing or over [maxBytes]. */
-    private fun readBytesUpTo(open: () -> InputStream?, maxBytes: Long): ByteArray? {
-        val input = open() ?: return null
-        input.use { ins ->
-            val out = ByteArrayOutputStream()
-            val buf = ByteArray(64 * 1024)
-            var total = 0L
-            while (true) {
-                val n = ins.read(buf)
-                if (n < 0) break
-                if (n == 0) continue
-                total += n
-                if (total > maxBytes) return null
-                out.write(buf, 0, n)
+    private fun loadSignature(open: () -> InputStream?, cleanup: () -> Unit = {}) {
+        if (!_state.value.inputEnabled) {
+            cleanup()
+            return
+        }
+        restoreJob?.cancel()
+        signatureLoadJob?.cancel()
+        val seq = ++signatureSeq
+        _state.update { it.copy(loadingSignature = true, error = null) }
+        signatureLoadJob = viewModelScope.launch {
+            try {
+                val loaded = withContext(Dispatchers.IO) {
+                    try {
+                        decodeSignature(open)
+                    } finally {
+                        cleanup()
+                    }
+                }
+                if (seq != signatureSeq) return@launch
+                val stored = if (loaded.encodable != null &&
+                    loaded.result is SignatureLoader.Result.Ok
+                ) {
+                    withContext(storeDispatcher) {
+                        signatureStore.save(loaded.encodable)
+                    }
+                } else {
+                    false
+                }
+                if (seq != signatureSeq) return@launch
+                applySignatureResult(loaded.result, stored)
+            } finally {
+                if (seq == signatureSeq) {
+                    _state.update { it.copy(loadingSignature = false) }
+                }
             }
-            return out.toByteArray()
         }
     }
 
@@ -346,10 +428,13 @@ class SignViewModel(application: Application) : AndroidViewModel(application) {
     fun clearSignature() {
         val snapshot = _state.value
         if (!snapshot.inputEnabled) return
+        signatureSeq++
+        restoreJob?.cancel()
+        signatureLoadJob?.cancel()
         previewJob?.cancel()
         previewSeq++
         clearOutputs()
-        viewModelScope.launch(Dispatchers.IO) { signatureStore.clear() }
+        viewModelScope.launch(storeDispatcher) { signatureStore.clear() }
         _state.update {
             it.copy(
                 signature = null,
@@ -367,12 +452,13 @@ class SignViewModel(application: Application) : AndroidViewModel(application) {
     // ----------------------------------------------------------- signer name
 
     fun onNameChange(value: String) {
+        val snapshot = _state.value
+        if (!snapshot.inputEnabled) return
         val capped = if (value.length > limits.maxSignerNameChars) {
             value.take(limits.maxSignerNameChars)
         } else {
             value
         }
-        val snapshot = _state.value
         if (capped == snapshot.signerName) return
         if (snapshot.items.isNotEmpty()) clearOutputs()
         _state.update { it.copy(signerName = capped, items = emptyList(), shareRequest = null) }
@@ -383,7 +469,9 @@ class SignViewModel(application: Application) : AndroidViewModel(application) {
 
     /**
      * Re-runs preview analysis/render for the first selected PDF. Stale jobs
-     * are cancelled and results from an older sequence number are dropped.
+     * are cancelled, preview work is serialized on [previewDispatcher], and
+     * results from an older sequence number are dropped. The loader caches
+     * the parsed session and rendered bitmaps for the current PDF.
      */
     private fun schedulePreview(debounceMs: Long) {
         previewJob?.cancel()
@@ -400,7 +488,8 @@ class SignViewModel(application: Application) : AndroidViewModel(application) {
         _state.update { it.copy(preview = PreviewState.Loading) }
         previewJob = viewModelScope.launch {
             if (debounceMs > 0) delay(debounceMs)
-            val result = withContext(Dispatchers.IO) {
+            val thisJob = coroutineContext[Job]
+            val result = withContext(previewDispatcher) {
                 PreviewLoader.load(
                     context = getApplication<Application>(),
                     uri = pdf.uri,
@@ -408,6 +497,7 @@ class SignViewModel(application: Application) : AndroidViewModel(application) {
                     signerName = name,
                     signature = signature,
                     limits = limits,
+                    cancelled = { thisJob?.isActive != true },
                 )
             }
             if (seq == previewSeq) {
@@ -420,11 +510,14 @@ class SignViewModel(application: Application) : AndroidViewModel(application) {
 
     fun sign() {
         val snapshot = _state.value
+        if (!snapshot.inputEnabled) return
         val pdfs = snapshot.pdfs
         val signature = snapshot.signature ?: return
         val name = snapshot.signerName.trim()
-        if (snapshot.signing || snapshot.writing || pdfs.isEmpty() || name.isEmpty()) return
+        if (pdfs.isEmpty() || name.isEmpty()) return
 
+        previewJob?.cancel()
+        previewSeq++
         clearOutputs()
         val initialItems = pdfs.map { BatchItem(it) }
         _state.update {
@@ -440,6 +533,7 @@ class SignViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val app = getApplication<Application>()
             val outDir = File(app.cacheDir, "outputs").apply { mkdirs() }
+            val workDir = File(app.cacheDir, "work").apply { mkdirs() }
             val usedNames = mutableSetOf<String>()
             var completed = 0
             try {
@@ -456,30 +550,42 @@ class SignViewModel(application: Application) : AndroidViewModel(application) {
                     }
                     val outcome: BatchItem = try {
                         withContext(Dispatchers.IO) {
-                            val bytes = DocumentIo.readBytesCapped(
-                                resolver, pdf.uri, limits.maxInputBytes,
-                            )
-                            val result = Pipeline.processPdf(bytes, name, signature, limits)
-                            val placeholderCount = result.pages.sumOf { it.decisions.size }
-                            if (placeholderCount == 0) {
-                                BatchItem(pdf, SignItemStatus.NO_PLACEHOLDER)
-                            } else {
-                                val uniqueName = InputRules.uniqueFileName(
-                                    InputRules.signedFileName(pdf.name), usedNames,
+                            val stamp = System.nanoTime()
+                            val workIn = File(workDir, "in_$stamp.pdf")
+                            val tempOut = File(outDir, ".tmp_$stamp.pdf")
+                            try {
+                                DocumentIo.copyUriToFileCapped(
+                                    resolver, pdf.uri, limits.maxInputBytes, workIn,
                                 )
-                                val file = File(outDir, uniqueName)
-                                FileOutputStream(file).use { it.write(result.outputPdf) }
-                                BatchItem(
-                                    source = pdf,
-                                    status = SignItemStatus.SIGNED,
-                                    signed = SignedOutput(
-                                        file = file,
-                                        fileName = uniqueName,
-                                        sizeBytes = file.length(),
-                                        placeholderCount = placeholderCount,
-                                        signedPageCount = result.pages.size,
-                                    ),
+                                val result = Pipeline.processPdfToFile(
+                                    workIn, tempOut, name, signature, limits,
                                 )
+                                if (result.placeholderCount == 0) {
+                                    BatchItem(pdf, SignItemStatus.NO_PLACEHOLDER)
+                                } else {
+                                    val uniqueName = InputRules.uniqueFileName(
+                                        InputRules.signedFileName(pdf.name), usedNames,
+                                    )
+                                    val file = File(outDir, uniqueName)
+                                    if (!tempOut.renameTo(file)) {
+                                        tempOut.copyTo(file, overwrite = true)
+                                        tempOut.delete()
+                                    }
+                                    BatchItem(
+                                        source = pdf,
+                                        status = SignItemStatus.SIGNED,
+                                        signed = SignedOutput(
+                                            file = file,
+                                            fileName = uniqueName,
+                                            sizeBytes = file.length(),
+                                            placeholderCount = result.placeholderCount,
+                                            signedPageCount = result.signedPageCount,
+                                        ),
+                                    )
+                                }
+                            } finally {
+                                workIn.delete()
+                                tempOut.delete()
                             }
                         }
                     } catch (e: CancellationException) {
@@ -519,16 +625,16 @@ class SignViewModel(application: Application) : AndroidViewModel(application) {
 
     /** Writes the single signed PDF, or all signed PDFs as a ZIP when [zip]. */
     fun saveTo(uri: Uri, zip: Boolean) {
-        val outputs = _state.value.signedOutputs
-        if (outputs.isEmpty() || _state.value.writing) return
+        val snapshot = _state.value
+        val outputs = snapshot.signedOutputs
+        if (outputs.isEmpty() || !snapshot.inputEnabled) return
         if (!zip && outputs.size != 1) return
         val label = if (zip) InputRules.ZIP_FILE_NAME else outputs.single().fileName
         _state.update { it.copy(writing = true, error = null) }
         viewModelScope.launch {
-            val ok = runCatching {
+            try {
                 withContext(Dispatchers.IO) {
-                    val out = resolver.openOutputStream(uri, "rwt")
-                        ?: throw IOException("Could not open destination.")
+                    val out = openDestination(uri)
                     out.use { stream ->
                         if (zip) {
                             ZipExporter.writeZip(
@@ -536,41 +642,74 @@ class SignViewModel(application: Application) : AndroidViewModel(application) {
                                 outputs.map { it.fileName to it.file },
                             )
                         } else {
-                            outputs.single().file.inputStream().use { it.copyTo(stream) }
+                            copyFile(outputs.single().file, stream)
                         }
                     }
                 }
-            }.isSuccess
-            _state.update {
-                if (ok) {
-                    it.copy(writing = false, toast = "Saved $label")
-                } else {
-                    it.copy(writing = false, error = "Could not save the file.")
-                }
+                _state.update { it.copy(writing = false, toast = "Saved $label") }
+            } catch (e: CancellationException) {
+                _state.update { it.copy(writing = false) }
+                throw e
+            } catch (e: Exception) {
+                _state.update { it.copy(writing = false, error = "Could not save the file.") }
+            }
+        }
+    }
+
+    private fun openDestination(uri: Uri): OutputStream {
+        val truncate = try {
+            resolver.openOutputStream(uri, "rwt")
+        } catch (e: Exception) {
+            null
+        }
+        if (truncate != null) return truncate
+        val fallback = try {
+            resolver.openOutputStream(uri, "wt")
+        } catch (e: Exception) {
+            null
+        }
+        if (fallback != null) return fallback
+        return resolver.openOutputStream(uri) ?: throw IOException("Could not open destination.")
+    }
+
+    private fun copyFile(file: File, out: OutputStream) {
+        val buf = ByteArray(64 * 1024)
+        file.inputStream().use { ins ->
+            while (true) {
+                val n = ins.read(buf)
+                if (n < 0) break
+                if (n > 0) out.write(buf, 0, n)
             }
         }
     }
 
     /**
      * Prepares a shareable cache URI: the PDF for one signed file, or
-     * `signed_pdfs.zip` for a batch (mirrors server bulk download).
+     * `signed_pdfs.zip` for a batch (mirrors server bulk download). Each
+     * share gets its own subfolder so overwriting does not break a receiver
+     * still reading the previous share's URI; folders older than an hour are
+     * cleaned up.
      */
     fun share() {
-        val outputs = _state.value.signedOutputs
-        if (outputs.isEmpty() || _state.value.writing) return
+        val snapshot = _state.value
+        val outputs = snapshot.signedOutputs
+        if (outputs.isEmpty() || !snapshot.inputEnabled) return
         _state.update { it.copy(writing = true, error = null) }
         viewModelScope.launch {
-            val outcome = runCatching {
-                withContext(Dispatchers.IO) {
+            try {
+                val req = withContext(Dispatchers.IO) {
                     val app = getApplication<Application>()
-                    val dir = File(app.cacheDir, "share").apply { mkdirs() }
-                    dir.listFiles()?.forEach { it.delete() }
+                    val root = File(app.cacheDir, "share").apply { mkdirs() }
+                    if (!root.isDirectory) throw IOException("Could not create share folder.")
+                    val cutoff = System.currentTimeMillis() - 60L * 60L * 1000L
+                    root.listFiles()?.forEach { f ->
+                        if (f.lastModified() < cutoff) f.deleteRecursively()
+                    }
+                    val dir = newShareDir(root)
                     if (outputs.size == 1) {
                         val out = outputs.single()
                         val file = File(dir, out.fileName)
-                        out.file.inputStream().use { ins ->
-                            file.outputStream().use { o -> ins.copyTo(o) }
-                        }
+                        file.outputStream().use { o -> copyFile(out.file, o) }
                         val uri = FileProvider.getUriForFile(
                             app, "${app.packageName}.fileprovider", file,
                         )
@@ -589,18 +728,27 @@ class SignViewModel(application: Application) : AndroidViewModel(application) {
                         ShareRequest(listOf(uri), "application/zip", "Share signed ZIP")
                     }
                 }
+                _state.update { it.copy(writing = false, shareRequest = req) }
+            } catch (e: CancellationException) {
+                _state.update { it.copy(writing = false) }
+                throw e
+            } catch (e: Exception) {
+                _state.update {
+                    it.copy(writing = false, error = "Could not prepare the file to share.")
+                }
             }
-            outcome.fold(
-                onSuccess = { req ->
-                    _state.update { it.copy(writing = false, shareRequest = req) }
-                },
-                onFailure = {
-                    _state.update {
-                        it.copy(writing = false, error = "Could not prepare the file to share.")
-                    }
-                },
-            )
         }
+    }
+
+    private fun newShareDir(root: File): File {
+        val stamp = System.currentTimeMillis()
+        var i = 0
+        while (i < 1000) {
+            val dir = File(root, if (i == 0) "share_$stamp" else "share_${stamp}_$i")
+            if (!dir.exists() && dir.mkdirs()) return dir
+            i++
+        }
+        throw IOException("Could not create share folder.")
     }
 
     fun onShareLaunched() = _state.update { it.copy(shareRequest = null) }
@@ -610,8 +758,11 @@ class SignViewModel(application: Application) : AndroidViewModel(application) {
 
     /** Clears PDFs + results but keeps the signature and name for the next run. */
     fun reset() {
+        val snapshot = _state.value
+        if (!snapshot.inputEnabled) return
         previewJob?.cancel()
         previewSeq++
+        PreviewLoader.clearCache()
         clearOutputs()
         _state.update {
             it.copy(

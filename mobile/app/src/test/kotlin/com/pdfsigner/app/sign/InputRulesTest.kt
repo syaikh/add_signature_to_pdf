@@ -49,6 +49,30 @@ class InputRulesTest {
     }
 
     @Test
+    fun unicodeNamesStayWithinFilesystemByteLimit() {
+        val input = "\u4f60".repeat(150) + ".pdf" // 3-byte UTF-8 chars, >255 bytes
+        val signed = InputRules.signedFileName(input)
+        assertTrue(signed.toByteArray(Charsets.UTF_8).size <= 255)
+        assertTrue(signed, signed.endsWith("_signed.pdf"))
+
+        val used = mutableSetOf<String>()
+        val first = InputRules.uniqueFileName(signed, used)
+        val second = InputRules.uniqueFileName(signed, used)
+        assertTrue(first.toByteArray(Charsets.UTF_8).size <= 255)
+        assertTrue(second.toByteArray(Charsets.UTF_8).size <= 255)
+        assertTrue(second, second.endsWith("_2.pdf"))
+
+        // A directly-passed oversized name is also clamped for collisions.
+        val usedLong = mutableSetOf<String>()
+        val raw = "\u4f60".repeat(100) + ".pdf"
+        val a = InputRules.uniqueFileName(raw, usedLong)
+        val b = InputRules.uniqueFileName(raw, usedLong)
+        assertTrue(a.toByteArray(Charsets.UTF_8).size <= 255)
+        assertTrue(b.toByteArray(Charsets.UTF_8).size <= 255)
+        assertTrue(b, b.endsWith("_2.pdf"))
+    }
+
+    @Test
     fun batchCapAndZipNameMatchServer() {
         assertEquals(20, InputRules.MAX_BATCH_FILES)
         assertEquals("signed_pdfs.zip", InputRules.ZIP_FILE_NAME)
@@ -71,6 +95,7 @@ class InputRulesTest {
             SignException.TooManyPages(250, 200),
             SignException.InvalidSignerName(201, 200),
             SignException.Corrupt(IOException("bad")),
+            SignException.PlaceholderRemovalFailed(),
             SignException.EngineFailure(RuntimeException("boom")),
         )
         assertTrue(InputRules.describeFailure(errors[0]).contains("not a PDF"))
@@ -78,7 +103,8 @@ class InputRulesTest {
         assertTrue(InputRules.describeFailure(errors[2]).contains("200"))
         assertTrue(InputRules.describeFailure(errors[3]).contains("200"))
         assertTrue(InputRules.describeFailure(errors[4]).contains("password-protected"))
-        assertTrue(InputRules.describeFailure(errors[5]).contains("boom"))
+        assertTrue(InputRules.describeFailure(errors[5]).contains("placeholder"))
+        assertTrue(InputRules.describeFailure(errors[6]).contains("boom"))
         for (e in errors) {
             assertTrue("empty message for $e", InputRules.describeFailure(e).isNotBlank())
         }
