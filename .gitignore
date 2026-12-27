@@ -20,8 +20,12 @@ build/
 local.properties
 mobile/.gradle/
 mobile/local.properties
+mobile/keystore.properties
+mobile/keystore/
 *.apk
 *.aab
+*.jks
+*.keystore
 
 
 # OpenCode generated search index
