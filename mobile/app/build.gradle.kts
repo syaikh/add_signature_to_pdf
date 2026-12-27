@@ -56,6 +56,7 @@ dependencies {
     // See awt-stubs/build.gradle.kts for the class-loading rationale.
     implementation(project(":awt-stubs"))
     implementation(libs.androidx.core.ktx)
+    implementation(libs.androidx.core.splashscreen)
     implementation(libs.androidx.activity.compose)
     implementation(libs.androidx.lifecycle.viewmodel.compose)
     implementation(libs.androidx.lifecycle.runtime.compose)

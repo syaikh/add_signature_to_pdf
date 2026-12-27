@@ -1,5 +1,6 @@
 package com.pdfsigner.app.ui
 
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -44,7 +45,10 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -119,8 +123,13 @@ fun SignRoute(viewModel: SignViewModel = viewModel()) {
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
         }
-        context.startActivity(Intent.createChooser(send, req.title))
-        viewModel.onShareLaunched()
+        try {
+            context.startActivity(Intent.createChooser(send, req.title))
+        } catch (e: ActivityNotFoundException) {
+            viewModel.reportError("No app available to share this file.")
+        } finally {
+            viewModel.onShareLaunched()
+        }
     }
 
     SignScreen(
@@ -136,6 +145,7 @@ fun SignRoute(viewModel: SignViewModel = viewModel()) {
         onTakePhoto = {
             viewModel.createCaptureUri()?.let { cameraLauncher.launch(it) }
         },
+        onClearSignature = viewModel::clearSignature,
         onNameChange = viewModel::onNameChange,
         onSign = viewModel::sign,
         onSave = {
@@ -160,6 +170,7 @@ fun SignScreen(
     onRemovePdf: (Uri) -> Unit,
     onPickImage: () -> Unit,
     onTakePhoto: () -> Unit,
+    onClearSignature: () -> Unit,
     onNameChange: (String) -> Unit,
     onSign: () -> Unit,
     onSave: () -> Unit,
@@ -172,11 +183,19 @@ fun SignScreen(
         state.pdfs.isNotEmpty() &&
         state.signature != null &&
         state.signerName.isNotBlank()
+    var showLicenses by rememberSaveable { mutableStateOf(false) }
+
+    if (showLicenses) {
+        LicensesDialog(onDismiss = { showLicenses = false })
+    }
 
     Scaffold(
         topBar = {
             TopAppBar(
                 title = { Text("PDF Signer", fontWeight = FontWeight.SemiBold) },
+                actions = {
+                    TextButton(onClick = { showLicenses = true }) { Text("Licenses") }
+                },
             )
         },
         snackbarHost = { SnackbarHost(snackbarHostState) },
@@ -214,6 +233,7 @@ fun SignScreen(
                     inputEnabled = inputEnabled,
                     onPickImage = onPickImage,
                     onTakePhoto = onTakePhoto,
+                    onClearSignature = onClearSignature,
                 )
             }
 
@@ -417,6 +437,7 @@ private fun SignatureSection(
     inputEnabled: Boolean,
     onPickImage: () -> Unit,
     onTakePhoto: () -> Unit,
+    onClearSignature: () -> Unit,
 ) {
     val preview = state.signaturePreview
     if (preview == null) {
@@ -451,6 +472,24 @@ private fun SignatureSection(
             }
             OutlinedButton(onClick = onTakePhoto, enabled = inputEnabled) {
                 Text("Retake")
+            }
+        }
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                if (state.signatureStored) {
+                    "Saved encrypted on this device for next time."
+                } else {
+                    "Used only for this run."
+                },
+                modifier = Modifier.weight(1f),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            TextButton(onClick = onClearSignature, enabled = inputEnabled) {
+                Text("Remove signature")
             }
         }
     }
@@ -728,6 +767,7 @@ private fun SignScreenPreview() {
             onRemovePdf = {},
             onPickImage = {},
             onTakePhoto = {},
+            onClearSignature = {},
             onNameChange = {},
             onSign = {},
             onSave = {},

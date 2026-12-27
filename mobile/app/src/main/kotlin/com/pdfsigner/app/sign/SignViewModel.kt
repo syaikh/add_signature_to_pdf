@@ -22,10 +22,13 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
+import java.io.InputStream
 
 /** A PDF chosen through SAF, shown in the form. */
 data class PickedPdf(
@@ -71,6 +74,8 @@ data class SignUiState(
     val pdfs: List<PickedPdf> = emptyList(),
     val signature: SignatureImage? = null,
     val signaturePreview: Bitmap? = null,
+    /** True when the current signature is stored encrypted for next launch. */
+    val signatureStored: Boolean = false,
     val signerName: String = "",
     val preview: PreviewState = PreviewState.Idle,
     val signing: Boolean = false,
@@ -98,6 +103,7 @@ class SignViewModel(application: Application) : AndroidViewModel(application) {
 
     private val limits = SignLimits.DEFAULT
     private val resolver get() = getApplication<Application>().contentResolver
+    private val signatureStore = SignatureStore(application)
 
     private val _state = MutableStateFlow(SignUiState())
     val state: StateFlow<SignUiState> = _state.asStateFlow()
@@ -105,6 +111,10 @@ class SignViewModel(application: Application) : AndroidViewModel(application) {
     private var pendingCapture: File? = null
     private var previewJob: Job? = null
     private var previewSeq = 0L
+
+    init {
+        restoreStoredSignature()
+    }
 
     // ------------------------------------------------------------------ PDF
 
@@ -210,12 +220,31 @@ class SignViewModel(application: Application) : AndroidViewModel(application) {
 
     // ------------------------------------------------------------ signature
 
+    /** Restores the encrypted saved signature (if any) on cold start. */
+    private fun restoreStoredSignature() {
+        viewModelScope.launch {
+            val restored = withContext(Dispatchers.IO) {
+                val bytes = signatureStore.load() ?: return@withContext null
+                val result = SignatureLoader.load { ByteArrayInputStream(bytes) }
+                if (result is SignatureLoader.Result.Ok) {
+                    result
+                } else {
+                    signatureStore.clear()
+                    null
+                }
+            }
+            if (restored != null && _state.value.signature == null) {
+                applySignatureResult(restored, stored = true)
+            }
+        }
+    }
+
     fun onImagePicked(uri: Uri) {
         viewModelScope.launch {
-            val result = withContext(Dispatchers.IO) {
-                SignatureLoader.load { resolver.openInputStream(uri) }
+            val (result, stored) = withContext(Dispatchers.IO) {
+                loadSignatureSafely { resolver.openInputStream(uri) }
             }
-            applySignatureResult(result)
+            applySignatureResult(result, stored)
         }
     }
 
@@ -241,14 +270,57 @@ class SignViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         viewModelScope.launch {
-            val result = withContext(Dispatchers.IO) {
-                SignatureLoader.load { FileInputStream(file) }.also { file.delete() }
+            val (result, stored) = withContext(Dispatchers.IO) {
+                try {
+                    loadSignatureSafely { FileInputStream(file) }
+                } finally {
+                    file.delete()
+                }
             }
-            applySignatureResult(result)
+            applySignatureResult(result, stored)
         }
     }
 
-    private fun applySignatureResult(result: SignatureLoader.Result) {
+    /**
+     * Loads an image from [open] and, when it is small enough, persists the
+     * original bytes encrypted so the signature returns on next launch.
+     * Larger images still sign normally, they are just not stored.
+     */
+    private fun loadSignatureSafely(open: () -> InputStream?): Pair<SignatureLoader.Result, Boolean> = try {
+        val bytes = readBytesUpTo(open, SignatureStore.MAX_BYTES)
+        if (bytes == null) {
+            SignatureLoader.load(open) to false
+        } else {
+            val result = SignatureLoader.load { ByteArrayInputStream(bytes) }
+            val stored = result is SignatureLoader.Result.Ok && signatureStore.save(bytes)
+            result to stored
+        }
+    } catch (e: OutOfMemoryError) {
+        SignatureLoader.Result.Failed("Image is too large to process.") to false
+    } catch (e: Exception) {
+        SignatureLoader.Result.Failed("Could not read the image.") to false
+    }
+
+    /** Returns the stream bytes, or null when the stream is missing or over [maxBytes]. */
+    private fun readBytesUpTo(open: () -> InputStream?, maxBytes: Long): ByteArray? {
+        val input = open() ?: return null
+        input.use { ins ->
+            val out = ByteArrayOutputStream()
+            val buf = ByteArray(64 * 1024)
+            var total = 0L
+            while (true) {
+                val n = ins.read(buf)
+                if (n < 0) break
+                if (n == 0) continue
+                total += n
+                if (total > maxBytes) return null
+                out.write(buf, 0, n)
+            }
+            return out.toByteArray()
+        }
+    }
+
+    private fun applySignatureResult(result: SignatureLoader.Result, stored: Boolean = false) {
         when (result) {
             is SignatureLoader.Result.Ok -> {
                 clearOutputs()
@@ -256,6 +328,7 @@ class SignViewModel(application: Application) : AndroidViewModel(application) {
                     it.copy(
                         signature = result.signature,
                         signaturePreview = result.preview,
+                        signatureStored = stored,
                         items = emptyList(),
                         shareRequest = null,
                         error = null,
@@ -266,6 +339,28 @@ class SignViewModel(application: Application) : AndroidViewModel(application) {
             is SignatureLoader.Result.Failed -> _state.update {
                 it.copy(error = result.message)
             }
+        }
+    }
+
+    /** Clears the current signature and deletes the encrypted saved copy. */
+    fun clearSignature() {
+        val snapshot = _state.value
+        if (!snapshot.inputEnabled) return
+        previewJob?.cancel()
+        previewSeq++
+        clearOutputs()
+        viewModelScope.launch(Dispatchers.IO) { signatureStore.clear() }
+        _state.update {
+            it.copy(
+                signature = null,
+                signaturePreview = null,
+                signatureStored = false,
+                preview = PreviewState.Idle,
+                items = emptyList(),
+                progress = null,
+                toast = null,
+                shareRequest = null,
+            )
         }
     }
 
@@ -511,6 +606,7 @@ class SignViewModel(application: Application) : AndroidViewModel(application) {
     fun onShareLaunched() = _state.update { it.copy(shareRequest = null) }
     fun onToastShown() = _state.update { it.copy(toast = null) }
     fun dismissError() = _state.update { it.copy(error = null) }
+    fun reportError(message: String) = _state.update { it.copy(error = message) }
 
     /** Clears PDFs + results but keeps the signature and name for the next run. */
     fun reset() {

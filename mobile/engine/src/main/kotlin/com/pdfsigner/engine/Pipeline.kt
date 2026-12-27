@@ -246,6 +246,7 @@ object Pipeline {
         signerName: String,
         signature: SignatureImage,
     ): SignResult {
+        Sanitizer.stripActiveContent(doc)
         val pageResults = mutableListOf<PageResult>()
         var signatureXObject: PDImageXObject? = null // one per document
         for (pageIndex in 0 until doc.numberOfPages) {

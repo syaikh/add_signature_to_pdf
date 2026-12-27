@@ -3,12 +3,15 @@
 
     <!-- No permissions on purpose: fully offline, SAF/photo-picker/camera-intent only. -->
     <application
+        android:icon="@mipmap/ic_launcher"
         android:label="PDF Signer"
+        android:roundIcon="@mipmap/ic_launcher_round"
         android:supportsRtl="true"
         android:theme="@style/Theme.PdfSigner">
         <activity
             android:name=".MainActivity"
-            android:exported="true">
+            android:exported="true"
+            android:theme="@style/Theme.PdfSigner.Starting">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />

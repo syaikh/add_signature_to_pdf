@@ -1,6 +1,6 @@
 # Plan: Offline Android PDF Signer
 
-> Status: approved for execution. Created after requirement assessment (Dec 2026).
+> Status: M0–M5 complete (Dec 2026). Created after requirement assessment.
 
 ## Decisions
 
@@ -65,7 +65,7 @@ Unused on mobile: `cli/`, `web/` (auth, ratelimit, session), `deploy/`.
 5. Sign in a background coroutine with progress
 6. Save via SAF (`ACTION_CREATE_DOCUMENT`) or share
 7. Batch mode: N files → progress list → save-all / ZIP export
-8. Optional: persist signature in `EncryptedSharedPreferences` for reuse
+8. Persist signature encrypted on-device (M5: Android Keystore AES-256-GCM + private prefs) for reuse, removable from the Signature step
 
 ## Milestones (~2–3 weeks)
 
@@ -76,7 +76,7 @@ Unused on mobile: `cli/`, `web/` (auth, ratelimit, session), `deploy/`.
 | **M2** ✅ | Engine port + parity unit tests mirroring `test_main.py`, fixtures from `input/` — see M2 findings below | 2–3 days |
 | **M3** ✅ | Compose UI: pick → signature → name → sign → save/share — see M3 findings below | 3–5 days |
 | **M4** ✅ | Preview overlays + multi-file batch with progress and ZIP export — see M4 findings below | 2–3 days |
-| **M5** | Polish: stored signature, error states, icon/splash, OSS-license notice, README section | 1–2 days |
+| **M5** ✅ | Polish: stored signature, error states, icon/splash, OSS-license notice, README section — see M5 findings below | 1–2 days |
 
 ## M1 findings (Dec 2026) — spike PASSED on device
 
@@ -194,7 +194,7 @@ Test count after the review: **27/27 green** (3 parameterized fixture tests
 
 **Left for M3 (app boundary) — done in M3:** sealed `SignException` +
 `SignLimits` and background-dispatcher execution (S1); input file-size cap
-and page-count cap (S2). Still open: strip input JS/OpenAction at M5 (S4).
+and page-count cap (S2). Strip input JS/OpenAction (S4) added at M5.
 
 **What was ported:** MuPDF device grouping (`fz_add_stext_char_imp` — no
 boxer: `TEXTFLAGS_DICT` lacks `TEXT_SEGMENT`), search (`fz_search_stext_page`
@@ -368,8 +368,63 @@ the real Python pipeline using the same signature bytes/signer string:
   were reliable, and UI dumps can be stale/fail — verify fields by
   screenshot or fresh dump.
 
-**Left for M5:** stored signature (`EncryptedSharedPreferences`), strip
-input JS/OpenAction (S4), icon/splash, OSS-license notice, README section.
+## M5 findings (Dec 2026) — polish PASSED on device
+
+**Gate result:** `./gradlew build` green — **61 JVM tests** (45 engine + 16
+app), lint 0 errors, debug + release APKs. On-device E2E on the API 36
+emulator:
+- **Stored signature**: picked `hulya_signature.png` via Photo Picker →
+  Signature card shows "Saved encrypted on this device for next time." and
+  `Remove signature`. `shared_prefs/signature_store.xml` holds only a
+  base64 AES-GCM payload (`payload` key, no plaintext/PNG bytes).
+  `am force-stop` + relaunch restored the signature preview automatically
+  (no picker, "Saved encrypted…" caption). After picking `Report.pdf`, typing
+  the signer name and signing, **Save copy** produced `Report_signed.pdf`
+  that matches the Python reference pipeline with the same signature and
+  signer string: placeholder gone, 283×216 SMask image at the reference
+  rect, rendered diff **0.110%** (anti-aliased edges only). **Remove
+  signature** cleared `signature_store.xml` (`<map />`), reverted the step to
+  Choose image/Take photo and cleared preview while keeping PDFs/name; after
+  force-stop + relaunch no signature was restored.
+- **Licenses**: top-bar **Licenses** opens the full-screen notice with the
+  component list (PDFBox 3.0.8, Commons Logging 1.4.0, Kotlin/coroutines,
+  AndroidX), "no AGPL components" note, bundled third-party NOTICE and full
+  license texts (scrollable, verified by screenshot/scroll). Debug APK has
+  zero MuPDF/PyMuPDF/AGPL strings and only the AndroidX
+  `DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION` auto-added by the manifest
+  merger — app manifest still declares **no permissions** (no `INTERNET`).
+- **Icon/splash**: adaptive vector launcher icon (blue document + signature
+  squiggle, monochrome-safe foreground) appears in the launcher; splash via
+  `androidx.core:core-splashscreen:1.2.0` (`Theme.PdfSigner.Starting` →
+  `postSplashScreenTheme`) on day/night launch backgrounds. README gained an
+  "Android app (offline)" section (features, build/test commands, license
+  and duplicated-engine notes) and `mobile/` in the project structure.
+
+**Security review S4 (engine):** new `Sanitizer.kt` strips active content on
+the signing path before saving (preview never saves): catalog `/OpenAction`,
+catalog/page/annotation/form-field `/AA`, `/Names /JavaScript`, and
+JavaScript actions on annotations/form fields (including `/Next` chains);
+benign non-JS actions such as URI links are preserved. `Pipeline.processPdf`
+calls it for every signed document (also no-placeholder documents).
+`SanitizerTest` (2): synthetic PDF carrying all of the above + a benign URI
+link → output raw bytes contain no JS payload, catalog/page/annotation/field
+entries removed, URI link still present, placeholder still signed/text gone;
+no-placeholder document sanitized too.
+
+**Stored signature design:** instead of the deprecated
+`androidx.security:security-crypto`/Tink `EncryptedSharedPreferences`, M5
+uses the same primitive directly with no extra dependency: a non-exportable
+AES-256-GCM key in the Android Keystore (`AndroidKeyStore`) encrypts the
+original image bytes; only a versioned `[ver][ivLen][iv][ciphertext]`
+envelope base64 is kept in private `SharedPreferences`
+(`SignatureEnvelope.kt`, JVM-tested with `SignatureEnvelopeTest` (3) for
+round-trip/truncation/version/IV validation). `SignatureStore.kt` caps
+stored source images at 16 MiB (larger images still sign, just not stored),
+treats corrupt/undecryptable data as absent and clears it. `SignViewModel`
+restores on cold start (IO), saves on successful pick/capture, exposes
+`signatureStored` for the UI caption, and `clearSignature()` deletes the
+encrypted copy. Share chooser launch now catches `ActivityNotFoundException`
+and reports an error banner instead of crashing.
 
 ## Key risks & mitigations
 
@@ -391,16 +446,17 @@ input JS/OpenAction (S4), icon/splash, OSS-license notice, README section.
    consider incremental save.
 5. **JDK 25 vs build tools** — host JDK is 25; AGP/Gradle versions must
    support it (or install a JDK 17 toolchain). Checked at M0.
-6. **License hygiene** — app stays proprietary-compatible; ship PDFBox's
-   Apache-2.0 notice in an OSS-licenses screen. PyMuPDF is not linked into
-   the APK, so no AGPL obligation.
+6. **License hygiene** — **resolved at M5.** In-app Licenses screen ships
+   PDFBox's and commons-logging's NOTICE + full bundled license texts.
+   PyMuPDF is not linked into the APK (verified: no MuPDF/AGPL strings or
+   deps), so no AGPL obligation.
 
 ## Testing strategy
 
 - Port `test_main.py` cases to JVM unit tests in `engine/`.
 - Golden fixtures from `input/`: assert placeholder rects and layout decisions
   match the Python engine's output.
-- Manual visual checks on device/emulator at M1, M3, M4.
+- Manual visual checks on device/emulator at M1, M3, M4, M5.
 
 ## Out of scope
 
