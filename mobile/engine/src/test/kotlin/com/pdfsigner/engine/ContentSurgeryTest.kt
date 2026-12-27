@@ -85,6 +85,27 @@ class ContentSurgeryTest {
         assertTrue(out, out.contains("world"))
     }
 
+    @Test
+    fun placeholderSplitAcrossSingleGlyphTjOperators() {
+        // Google Docs / Skia emits one BT ... Tf ... Td <glyph> Tj ET block per glyph.
+        val glyphs = "{{SIGNATURE}}".map { c -> "<%02X> Tj".format(c.code) }
+        val content = "/F1 12 Tf (H) Tj " + glyphs.joinToString(" ") + " (!) Tj"
+        val out = strip(content)
+        assertFalse(out, out.contains("S"))
+        assertFalse(out, out.contains("{"))
+        assertTrue(out, out.contains("(H) Tj"))
+        assertTrue(out, out.contains("(!) Tj"))
+        assertEquals(13, Regex(Regex.escape("<> Tj")).findAll(out).count())
+    }
+
+    @Test
+    fun placeholderSplitAcrossLiteralTjOperators() {
+        val out = strip("/F1 12 Tf (Hi {{SIG) Tj (NATURE}}!) Tj")
+        assertFalse(out, out.contains("{{SIGNATURE}}"))
+        assertTrue(out, out.contains("(Hi )"))
+        assertTrue(out, out.contains("(!)"))
+    }
+
     // --- malformed input must never crash (B3/B4) -------------------------
 
     @Test

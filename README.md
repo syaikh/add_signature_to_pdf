@@ -73,9 +73,9 @@ must be made in both.
   signer identity, or tamper-evidence seal.
 - **Placeholder must be live page text.** The placeholder has to be extractable
   text drawn directly in the page content stream with a font PDFBox can map to
-  Unicode. Placeholders split across separate text-showing operators, inside
-  Form XObjects, or using fonts without usable Unicode mappings fail closed
-  with an error instead of being left behind invisibly.
+  Unicode (placeholders split across text-showing operators/runs are supported).
+  Placeholders inside Form XObjects or using fonts without usable Unicode
+  mappings fail closed with an error instead of being left behind invisibly.
 - **Rotated pages.** Text extraction uses horizontal grouping; pages with a
   non-zero `/Rotate` (90/180/270) are not fully supported for placeholder
   detection/placement, even though the preview reports display rotation.

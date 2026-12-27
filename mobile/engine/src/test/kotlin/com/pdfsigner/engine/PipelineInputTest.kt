@@ -109,10 +109,13 @@ class PipelineInputTest {
     }
 
     @Test
-    fun placeholderSplitAcrossSeparateTjOperatorsFailsClosed() {
+    fun placeholderSplitAcrossSeparateTjOperatorsIsRemoved() {
         val pdf = splitPlaceholderPdf()
-        assertThrows(SignException.PlaceholderRemovalFailed::class.java) {
-            Pipeline.processPdf(pdf, "Alice", signature)
+        val result = Pipeline.processPdf(pdf, "Alice", signature)
+        assertEquals(1, result.pages.sumOf { it.placeholderRects.size })
+        Loader.loadPDF(result.outputPdf).use { doc ->
+            val text = PDFTextStripper().getText(doc)
+            assertFalse(text.contains(PLACEHOLDER))
         }
     }
 

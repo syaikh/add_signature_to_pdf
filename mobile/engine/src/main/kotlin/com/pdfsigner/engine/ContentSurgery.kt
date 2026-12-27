@@ -60,14 +60,21 @@ internal object ContentSurgery {
      * Strips every occurrence of [PLACEHOLDER] from [content] (page [PDPage]
      * provides the font resources). Returns patched bytes — identical to the
      * input when nothing was found.
+     *
+     * Placeholders can be split across multiple text-showing operators, not
+     * just across strings inside one `TJ` array: Google Docs' Skia renderer,
+     * for example, emits one `BT ... Tf ... Td <glyph> Tj ET` block per glyph.
+     * All text-showing operations are therefore decoded into one logical text
+     * stream and matches are mapped back to byte spans in the owning string
+     * tokens.
      */
     fun strip(page: PDPage, content: ByteArray): ByteArray {
         val closeToArr = HashMap<Int, Int>() // `]` token index → `[` (Arr) token index
         val tokens = tokenize(content, closeToArr)
         val resources = page.resources
         var currentFont: PDFont? = null
-        val replacements = mutableListOf<Replacement>()
-        val handledStrs = HashSet<Int>() // Str token indexes already patched
+        val shows = mutableListOf<Show>()
+        val claimed = HashSet<Int>() // Str token indexes owned by one show op
 
         for ((i, tok) in tokens.withIndex()) {
             if (tok !is Tok.Op) continue
@@ -92,15 +99,10 @@ internal object ContentSurgery {
                     }
                 }
                 "Tj", "'", "\"" -> {
-                    val idx = i - 1
-                    val strTok = tokens.getOrNull(idx) as? Tok.Str ?: continue
-                    if (idx in handledStrs) continue
-                    if (handleSingleString(
-                            content, tokens, idx, strTok, tok, currentFont, replacements,
-                        )
-                    ) {
-                        handledStrs += idx
-                    }
+                    val strIdx = i - 1
+                    val strTok = tokens.getOrNull(strIdx) as? Tok.Str ?: continue
+                    if (!claimed.add(strIdx)) continue
+                    shows += Show(i, tok, strIdx, listOf(strIdx to strTok), currentFont)
                 }
                 "TJ" -> {
                     // The Arr token sits at the `[` position; the token right
@@ -113,13 +115,114 @@ internal object ContentSurgery {
                         else -> -1
                     }
                     val arrTok = tokens.getOrNull(arrIdx) as? Tok.Arr ?: continue
-                    handleArray(arrTok, tokens, currentFont, replacements, handledStrs)
+                    val elems = mutableListOf<Pair<Int, Tok.Str>>()
+                    for (e in arrTok.elements) {
+                        val t = tokens.getOrNull(e) as? Tok.Str ?: continue
+                        if (claimed.add(e)) elems += e to t
+                    }
+                    if (elems.isNotEmpty()) {
+                        shows += Show(i, tok, -1, elems, currentFont)
+                    }
                 }
             }
         }
 
-        if (replacements.isEmpty()) return content
+        val decodedParts = mutableListOf<DecodedPart>()
+        val text = StringBuilder()
+        for (show in shows) {
+            for ((tokIdx, tok) in show.tokens) {
+                val d = decode(tok.bytes, show.font)
+                decodedParts += DecodedPart(tokIdx, d, text.length, text.length + d.text.length)
+                text.append(d.text)
+            }
+        }
+        if (text.length < PLACEHOLDER.length) return content
 
+        /** Byte intervals [start, end) to delete per Str token index. */
+        val removed = HashMap<Int, MutableList<IntArray>>()
+        var searchFrom = 0
+        while (true) {
+            val phStart = text.indexOf(PLACEHOLDER, searchFrom)
+            if (phStart < 0) break
+            val phEnd = phStart + PLACEHOLDER.length
+            for (part in decodedParts) {
+                if (part.globalEnd <= phStart) continue
+                if (part.globalStart >= phEnd) break
+                val localStart = maxOf(phStart, part.globalStart) - part.globalStart
+                val localEnd = minOf(phEnd, part.globalEnd) - part.globalStart
+                val intervals = removed.getOrPut(part.tokIdx) { mutableListOf() }
+                for (k in localStart until localEnd) {
+                    intervals += intArrayOf(part.decoded.charStart[k], part.decoded.charEnd[k])
+                }
+            }
+            searchFrom = phEnd
+        }
+        if (removed.isEmpty()) return content
+
+        val replacements = mutableListOf<Replacement>()
+        for (show in shows) {
+            if (show.tokens.none { it.first in removed }) continue
+            val op = tokens[show.opIdx] as Tok.Op
+            if (op.name == "TJ") {
+                // Array elements are independent string tokens: replace each
+                // affected token with its remaining pieces (multiple adjacent
+                // strings in a TJ array are valid and visually contiguous).
+                for ((tokIdx, tok) in show.tokens) {
+                    val intervals = removed[tokIdx] ?: continue
+                    val chunks = remainingChunks(tok.bytes, intervals)
+                    val repl = if (chunks.isEmpty()) {
+                        emptyString(tok.isHex)
+                    } else {
+                        concat(chunks.map { strOf(it, tok.isHex) })
+                    }
+                    replacements += Replacement(tok.start, tok.end, repl)
+                }
+                continue
+            }
+
+            val (tokIdx, tok) = show.tokens.first()
+            val intervals = removed[tokIdx] ?: continue
+            val chunks = remainingChunks(tok.bytes, intervals)
+            if (chunks.isEmpty()) {
+                // Leave the operator (and any `"` operands) in place: `() Tj`,
+                // `() '` and `() "` all keep their line-move/word-spacing effects.
+                replacements += Replacement(tok.start, tok.end, emptyString(tok.isHex))
+                continue
+            }
+
+            // Partial removal in a single-string op: convert `str Tj` to
+            // `[before after] TJ`; `'` and `"` additionally preserve their
+            // line-move / spacing semantics (see B1).
+            val tj = byteArrayOf('['.code.toByte()) +
+                concat(chunks.map { strOf(it, tok.isHex) }) +
+                "] TJ".toByteArray(Charsets.US_ASCII)
+            when (op.name) {
+                "'" -> {
+                    val repl = "T* ".toByteArray(Charsets.US_ASCII) + tj
+                    replacements += Replacement(tok.start, op.end, repl)
+                }
+                "\"" -> {
+                    // Operands precede the string: `aw ac str "` →
+                    // `aw Tw ac Tc T* [before after] TJ`.
+                    val awTok = tokens.getOrNull(show.strIdx - 2) as? Tok.Other
+                    val acTok = tokens.getOrNull(show.strIdx - 1) as? Tok.Other
+                    if (awTok != null && acTok != null) {
+                        val aw = content.copyOfRange(awTok.start, awTok.end)
+                        val ac = content.copyOfRange(acTok.start, acTok.end)
+                        val repl = aw +
+                            " Tw ".toByteArray(Charsets.US_ASCII) + ac +
+                            " Tc T* ".toByteArray(Charsets.US_ASCII) + tj
+                        replacements += Replacement(awTok.start, op.end, repl)
+                    } else {
+                        val repl = "T* ".toByteArray(Charsets.US_ASCII) + tj
+                        replacements += Replacement(tok.start, op.end, repl)
+                    }
+                }
+                else -> replacements += Replacement(tok.start, op.end, tj)
+            }
+        }
+
+        if (replacements.isEmpty()) return content
         val out = ByteArrayOutputStream(content.size)
         var pos = 0
         for (r in replacements.sortedBy { it.start }) {
@@ -129,6 +232,42 @@ internal object ContentSurgery {
             pos = r.end
         }
         out.write(content, pos, content.size - pos)
+        return out.toByteArray()
+    }
+
+    private class Show(
+        val opIdx: Int,
+        val op: Tok.Op,
+        val strIdx: Int,
+        val tokens: List<Pair<Int, Tok.Str>>,
+        val font: PDFont?,
+    )
+
+    private class DecodedPart(
+        val tokIdx: Int,
+        val decoded: Decoded,
+        val globalStart: Int,
+        val globalEnd: Int,
+    )
+
+    /** Byte chunks of [bytes] left after deleting sorted/merged [intervals]. */
+    private fun remainingChunks(bytes: ByteArray, intervals: List<IntArray>): List<ByteArray> {
+        if (intervals.isEmpty()) return listOf(bytes)
+        val chunks = mutableListOf<ByteArray>()
+        var pos = 0
+        for (iv in intervals.sortedBy { it[0] }) {
+            val start = iv[0].coerceIn(0, bytes.size)
+            val end = iv[1].coerceIn(start, bytes.size)
+            if (start > pos) chunks += bytes.copyOfRange(pos, start)
+            if (end > pos) pos = end
+        }
+        if (pos < bytes.size) chunks += bytes.copyOfRange(pos, bytes.size)
+        return chunks
+    }
+
+    private fun concat(parts: List<ByteArray>): ByteArray {
+        val out = ByteArrayOutputStream(parts.sumOf { it.size })
+        for (p in parts) out.write(p)
         return out.toByteArray()
     }
 
@@ -167,112 +306,6 @@ internal object ContentSurgery {
             i += step
         }
         return Decoded(sb.toString(), starts.toIntArray(), ends.toIntArray())
-    }
-
-    /** Returns true when a replacement was emitted (caller marks the token). */
-    private fun handleSingleString(
-        content: ByteArray,
-        tokens: List<Tok>,
-        strIdx: Int,
-        strTok: Tok.Str,
-        opTok: Tok.Op,
-        font: PDFont?,
-        out: MutableList<Replacement>,
-    ): Boolean {
-        val d = decode(strTok.bytes, font)
-        val idx = d.text.indexOf(PLACEHOLDER)
-        if (idx < 0) return false
-        val end = idx + PLACEHOLDER.length
-        val cutStart = d.charStart[idx]
-        val cutEnd = d.charEnd[end - 1]
-        val before = strTok.bytes.copyOfRange(0, cutStart)
-        val after = strTok.bytes.copyOfRange(cutEnd, strTok.bytes.size)
-
-        if (before.isEmpty() && after.isEmpty()) {
-            // Leave the operator (and any `"` operands) in place: `() Tj`,
-            // `() '` and `() "` all keep their line-move/word-spacing effects.
-            out += Replacement(strTok.start, strTok.end, emptyString(strTok.isHex))
-        } else {
-            // Convert `str Tj` → `[before after] TJ`: the array form accepts two
-            // adjacent strings, and layout is irrelevant — the region is
-            // painted white afterwards. `'` and `"` also move to the next line
-            // (`"` additionally applies word/char spacing), so those effects
-            // must be preserved in the replacement.
-            val tj = byteArrayOf('['.code.toByte()) +
-                strOf(before, strTok.isHex) + strOf(after, strTok.isHex) +
-                "] TJ".toByteArray(Charsets.US_ASCII)
-            when (opTok.name) {
-                "'" -> {
-                    val repl = "T* ".toByteArray(Charsets.US_ASCII) + tj
-                    out += Replacement(strTok.start, opTok.end, repl)
-                }
-                "\"" -> {
-                    // Operands precede the string: `aw ac str "` →
-                    // `aw Tw ac Tc T* [before after] TJ`.
-                    val awTok = tokens.getOrNull(strIdx - 2) as? Tok.Other
-                    val acTok = tokens.getOrNull(strIdx - 1) as? Tok.Other
-                    if (awTok != null && acTok != null) {
-                        val aw = content.copyOfRange(awTok.start, awTok.end)
-                        val ac = content.copyOfRange(acTok.start, acTok.end)
-                        val repl = aw +
-                            " Tw ".toByteArray(Charsets.US_ASCII) + ac +
-                            " Tc T* ".toByteArray(Charsets.US_ASCII) + tj
-                        out += Replacement(awTok.start, opTok.end, repl)
-                    } else {
-                        val repl = "T* ".toByteArray(Charsets.US_ASCII) + tj
-                        out += Replacement(strTok.start, opTok.end, repl)
-                    }
-                }
-                else -> out += Replacement(strTok.start, opTok.end, tj)
-            }
-        }
-        return true
-    }
-
-    private fun handleArray(
-        arrTok: Tok.Arr,
-        tokens: List<Tok>,
-        font: PDFont?,
-        out: MutableList<Replacement>,
-        handled: MutableSet<Int>,
-    ) {
-        data class Elem(val tokIdx: Int, val tok: Tok.Str, val charStart: Int, val charEnd: Int, val d: Decoded)
-
-        val elems = mutableListOf<Elem>()
-        val sb = StringBuilder()
-        for (idx in arrTok.elements) {
-            val t = tokens.getOrNull(idx) as? Tok.Str ?: continue
-            val d = decode(t.bytes, font)
-            elems += Elem(idx, t, sb.length, sb.length + d.text.length, d)
-            sb.append(d.text)
-        }
-        val text = sb.toString()
-        val phStart = text.indexOf(PLACEHOLDER)
-        if (phStart < 0) return
-        val phEnd = phStart + PLACEHOLDER.length
-
-        for (e in elems) {
-            if (e.tokIdx in handled) continue // already patched by a nested op
-            val s = maxOf(phStart, e.charStart)
-            val en = minOf(phEnd, e.charEnd)
-            if (s >= en) continue // element lies outside the placeholder
-            val ls = s - e.charStart            // local char index (inclusive)
-            val le = en - e.charStart - 1        // local char index (inclusive)
-            val bs = e.d.charStart[ls]
-            val be = e.d.charEnd[le]
-            val bytes = e.tok.bytes
-            val before = bytes.copyOfRange(0, bs)
-            val after = bytes.copyOfRange(be, bytes.size)
-            if (before.isEmpty() && after.isEmpty()) {
-                out += Replacement(e.tok.start, e.tok.end, emptyString(e.tok.isHex))
-            } else {
-                out += Replacement(
-                    e.tok.start, e.tok.end,
-                    strOf(before, e.tok.isHex) + strOf(after, e.tok.isHex),
-                )
-            }
-            handled += e.tokIdx
-        }
     }
 
     private fun emptyString(isHex: Boolean) =

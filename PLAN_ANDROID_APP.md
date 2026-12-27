@@ -486,6 +486,19 @@ Android section documents visual-only signatures (not PAdES), live-text
 placeholder/content-surgery limits, rotated-page extraction limitation, and
 input caps.
 
+**Post-release fix (v0.1.1):** a Google Docs/Skia-exported PDF failed signing
+with `PlaceholderRemovalFailed` because the renderer emits one
+`BT ... Tf ... Tm/Td <glyph> Tj ET` block per glyph, so `{{SIGNATURE}}` was
+split across 13 separate text-showing operators. `ContentSurgery.strip` now
+decodes all text-showing operations on a page into one logical text stream,
+maps placeholder matches back to byte spans in the owning string tokens, and
+patches each token (full removal keeps the operator; partial removal preserves
+spacing/quote semantics; arrays replace affected elements in place). Unit
+tests cover per-glyph hex `Tj` sequences and split literal `Tj` ops; the
+reported fixture signs cleanly in the JVM engine and matches the Python
+reference render (0.078% diff, placeholder removed, image present). README
+limitations updated accordingly (Form XObjects still fail closed).
+
 **On-device verification (API 36 emulator):** picked `mukid_signature.png`
 via Photo Picker → encrypted store saved + restored after force-stop;
 selected all 4 `input/mukid` fixtures (including one without placeholder),
