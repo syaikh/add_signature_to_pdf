@@ -507,6 +507,17 @@ content height). Name/signature edits now keep the current preview visible
 (stale-while-revalidate) and only the background recompute updates it; PDF
 selection still shows Loading. Also removed a duplicate `loadingPdfs` update.
 
+**Post-release fix (v0.1.3):** the signer-name bounce still occurred on a
+physical phone (and reproduced on the emulator with Gboard visible). Root
+cause: without `windowSoftInputMode`, Android resolved the activity to
+`adjust=pan`, so the IME panned the whole window and re-panned it as the
+focused text field/cursor changed on each character. The activity now declares
+`windowSoftInputMode="adjustResize"` and the scrollable form applies
+`imePadding()` so the viewport shrinks above the keyboard without window
+translation. Emulator screen recordings while typing confirm the app content
+and top bar stay at a fixed vertical offset; the earlier stale-preview change
+is kept as an additional layout-stability improvement.
+
 **On-device verification (API 36 emulator):** picked `mukid_signature.png`
 via Photo Picker → encrypted store saved + restored after force-stop;
 selected all 4 `input/mukid` fixtures (including one without placeholder),
