@@ -25,8 +25,8 @@ android {
         // 26 (not 24): pdfbox-io 3.0.8 uses MethodHandle.invoke, which D8 only
         // dexes for API 26+. No PDFBox version fixes this (3.0.8 is latest).
         minSdk = 26
-        versionCode = 2
-        versionName = "0.1.1"
+        versionCode = 3
+        versionName = "0.1.2"
     }
 
     signingConfigs {

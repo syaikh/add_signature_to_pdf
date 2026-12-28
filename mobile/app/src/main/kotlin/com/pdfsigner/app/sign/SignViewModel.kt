@@ -416,7 +416,7 @@ class SignViewModel(application: Application) : AndroidViewModel(application) {
                         error = null,
                     )
                 }
-                schedulePreview(debounceMs = 0)
+                schedulePreview(debounceMs = 0, showLoading = false)
             }
             is SignatureLoader.Result.Failed -> _state.update {
                 it.copy(error = result.message)
@@ -462,7 +462,10 @@ class SignViewModel(application: Application) : AndroidViewModel(application) {
         if (capped == snapshot.signerName) return
         if (snapshot.items.isNotEmpty()) clearOutputs()
         _state.update { it.copy(signerName = capped, items = emptyList(), shareRequest = null) }
-        schedulePreview(debounceMs = 350)
+        // Keep the current preview visible while the debounced recompute runs:
+        // swapping Ready <-> Loading on every keystroke resizes the scroll
+        // content and makes the screen bounce with the keyboard open.
+        schedulePreview(debounceMs = 350, showLoading = false)
     }
 
     // ---------------------------------------------------------------- preview
@@ -473,7 +476,7 @@ class SignViewModel(application: Application) : AndroidViewModel(application) {
      * results from an older sequence number are dropped. The loader caches
      * the parsed session and rendered bitmaps for the current PDF.
      */
-    private fun schedulePreview(debounceMs: Long) {
+    private fun schedulePreview(debounceMs: Long, showLoading: Boolean = true) {
         previewJob?.cancel()
         val snapshot = _state.value
         val pdf = snapshot.pdfs.firstOrNull()
@@ -485,7 +488,13 @@ class SignViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         val seq = ++previewSeq
-        _state.update { it.copy(preview = PreviewState.Loading) }
+        // showLoading=false is used for text/signature edits on the same PDF:
+        // keep the existing preview (stale-while-revalidate) so its height
+        // stays stable instead of collapsing to the tiny Loading row and
+        // bouncing the form under the keyboard on every character.
+        if (showLoading || snapshot.preview is PreviewState.Idle) {
+            _state.update { it.copy(preview = PreviewState.Loading) }
+        }
         previewJob = viewModelScope.launch {
             if (debounceMs > 0) delay(debounceMs)
             val thisJob = coroutineContext[Job]

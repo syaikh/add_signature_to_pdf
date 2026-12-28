@@ -499,6 +499,14 @@ reported fixture signs cleanly in the JVM engine and matches the Python
 reference render (0.078% diff, placeholder removed, image present). README
 limitations updated accordingly (Form XObjects still fail closed).
 
+**Post-release fix (v0.1.2):** typing in the signer-name field bounced the
+screen with the keyboard open because `schedulePreview` set
+`PreviewState.Loading` on every `onNameChange`, collapsing the tall Ready
+preview to a one-line spinner and back for each character (changing scroll
+content height). Name/signature edits now keep the current preview visible
+(stale-while-revalidate) and only the background recompute updates it; PDF
+selection still shows Loading. Also removed a duplicate `loadingPdfs` update.
+
 **On-device verification (API 36 emulator):** picked `mukid_signature.png`
 via Photo Picker → encrypted store saved + restored after force-stop;
 selected all 4 `input/mukid` fixtures (including one without placeholder),
