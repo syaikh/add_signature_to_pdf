@@ -1,6 +1,6 @@
 # Plan: Offline Android PDF Signer
 
-> Status: M0–M6 complete (Dec 2026); release prep (R8/signing config, CI) remains. Created after requirement assessment.
+> Status: M0–M6 complete; offline Android releases v0.1.0–v0.1.3 shipped (latest **v0.1.3**, Dec 2026, versionCode 4). Release signing is configured; optional R8/resource shrinking and CI remain. Created after requirement assessment.
 
 ## Decisions
 
@@ -529,6 +529,30 @@ Pulled ZIP outputs match the Python reference pipeline: page counts/images
 preserved, `{{SIGNATURE}}` removed, rendered diff **0.01–0.23%** (anti-aliased
 edges / Base-14 font metric differences). File-based signing exercised the
 temp-file PDFBox stream cache on Android with no crash or OOM.
+
+## Release status and remaining prep (Dec 2026)
+
+- **Releases:** `android-v0.1.0` (initial offline app), `android-v0.1.1`
+  (Google Docs/Skia split-operator placeholder fix), `android-v0.1.2`
+  (stale preview during signer-name edits), `android-v0.1.3` (real keyboard
+  bounce fix via `adjustResize` + `imePadding`). All are signed with the same
+  release key (`mobile/keystore/release.jks` + untracked
+  `mobile/keystore.properties`); future APK updates must keep using that key.
+- **Current release verification:** `./gradlew build --no-daemon` green —
+  **74 JVM tests** (57 engine + 17 app), lint clean, debug + release APKs;
+  on-device API 36 emulator verified multi-PDF signing, preview, Save/Share
+  ZIP, and stable typing with the keyboard open.
+- **APK size / R8:** current signed release APK is ~11.7 MB with
+  `isMinifyEnabled = false`. A local trial enabling `isMinifyEnabled = true`
+  and `isShrinkResources = true` plus AGP's `dontwarn` rules for PDFBox's
+  unused AWT/SLF4J/log4j references produced a ~3.1 MB signed APK. It was not
+  committed or device-tested; enabling it requires keeping needed
+  PDFBox/FontBox resources and running the full fixture/emulator regression.
+- **Optional remaining work:** CI workflow for `./gradlew build`, final
+  physical-device regression (including Samsung keyboard/SAF/camera), and
+  app-store/AAB packaging only if Play Store distribution is desired.
+- **Documentation:** user-facing Android guide is in
+  [USER_GUIDE.md](USER_GUIDE.md); README links the latest release and guide.
 
 ## Key risks & mitigations
 
