@@ -5,9 +5,9 @@ PDF Signer is an offline Android app that places a signature image over every
 phone: the app has **no `INTERNET` permission** and does not upload PDFs or
 signature images anywhere.
 
-> **Latest release:** [Android v0.1.3](https://github.com/syaikh/add_signature_to_pdf/releases/tag/android-v0.1.3)
+> **Latest release:** [Android v0.1.4](https://github.com/syaikh/add_signature_to_pdf/releases/tag/android-v0.1.4)
 >
-> Direct APK: [pdf-signer-android-v0.1.3.apk](https://github.com/syaikh/add_signature_to_pdf/releases/download/android-v0.1.3/pdf-signer-android-v0.1.3.apk)
+> Direct APK: [pdf-signer-android-v0.1.4.apk](https://github.com/syaikh/add_signature_to_pdf/releases/download/android-v0.1.4/pdf-signer-android-v0.1.4.apk)
 
 ---
 
@@ -55,13 +55,13 @@ file or take a photo.
 
 ### Limits
 
-| Item | Limit |
-|---|---|
-| PDFs per batch | 20 |
-| Size per PDF | 50 MB |
-| Pages per PDF | 200 pages |
-| Signer name | 200 characters |
-| Password-protected PDFs | Not supported |
+| Item                    | Limit          |
+| ----------------------- | -------------- |
+| PDFs per batch          | 20             |
+| Size per PDF            | 50 MB          |
+| Pages per PDF           | 200 pages      |
+| Signer name             | 200 characters |
+| Password-protected PDFs | Not supported  |
 
 ---
 
@@ -90,7 +90,7 @@ Open **PDF Signer** and work through the four numbered steps.
 
 Type the signer's name as printed in the PDF. Matching ignores letter case
 and extra spacing. For example, if the document shows
-`Hulyatun Masukunah, S.Si.` under the placeholder, enter that name.
+`Paimin Sugiman, S.H.` under the placeholder, enter that name.
 
 The name is used to find the printed name near the placeholder and align the
 signature correctly. If the name is not found, the app still fills the
@@ -162,18 +162,18 @@ If a PDF has no placeholder, the preview says it will not be changed.
 
 ## 6. Limitations and troubleshooting
 
-| Message / situation | What it means / what to do |
-|---|---|
-| **No placeholder found — skipped** | The PDF has no extractable `{{SIGNATURE}}` text. Check the spelling and braces, and make sure it is normal text on a page (not an image/text box). Extract ZIPs before selecting PDFs. |
-| **Could not remove the `{{SIGNATURE}}` placeholder** | The placeholder exists in a form the app cannot safely edit, such as inside a Form XObject or drawn with a font without a usable Unicode mapping. Re-export the PDF with the placeholder as ordinary page text. |
-| **That file is not a PDF** | Pick `.pdf` files only. Compressed `.zip` files are not accepted as input. |
-| **This PDF is too large** | Each PDF must be 50 MB or smaller. |
-| **This PDF has too many pages** | Each PDF must have 200 pages or fewer. |
-| **Could not read this PDF — damaged or password-protected** | Remove the PDF password/encryption or re-export the file, then try again. |
-| **Signer name is too long** | Keep the signer name to 200 characters or fewer. |
-| **Preview unavailable** | The preview could not be rendered, but you can still try signing. Check the PDF is valid and not password-protected. |
-| **No signature image shown** | Choose a PNG/JPG image or take a photo; if the saved image is missing, pick it again. |
-| **Rotated pages** | Pages with a non-zero `/Rotate` (90°, 180°, 270°) are not fully supported for placeholder detection/placement. Straighten/export the page upright if signing fails or the preview looks wrong. |
+| Message / situation                                         | What it means / what to do                                                                                                                                                                                      |
+| ----------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **No placeholder found — skipped**                          | The PDF has no extractable `{{SIGNATURE}}` text. Check the spelling and braces, and make sure it is normal text on a page (not an image/text box). Extract ZIPs before selecting PDFs.                          |
+| **Could not remove the `{{SIGNATURE}}` placeholder**        | The placeholder exists in a form the app cannot safely edit, such as inside a Form XObject or drawn with a font without a usable Unicode mapping. Re-export the PDF with the placeholder as ordinary page text. |
+| **That file is not a PDF**                                  | Pick `.pdf` files only. Compressed `.zip` files are not accepted as input.                                                                                                                                      |
+| **This PDF is too large**                                   | Each PDF must be 50 MB or smaller.                                                                                                                                                                              |
+| **This PDF has too many pages**                             | Each PDF must have 200 pages or fewer.                                                                                                                                                                          |
+| **Could not read this PDF — damaged or password-protected** | Remove the PDF password/encryption or re-export the file, then try again.                                                                                                                                       |
+| **Signer name is too long**                                 | Keep the signer name to 200 characters or fewer.                                                                                                                                                                |
+| **Preview unavailable**                                     | The preview could not be rendered, but you can still try signing. Check the PDF is valid and not password-protected.                                                                                            |
+| **No signature image shown**                                | Choose a PNG/JPG image or take a photo; if the saved image is missing, pick it again.                                                                                                                           |
+| **Rotated pages**                                           | Pages with a non-zero `/Rotate` (90°, 180°, 270°) are not fully supported for placeholder detection/placement. Straighten/export the page upright if signing fails or the preview looks wrong.                  |
 
 ### Tips
 

@@ -25,8 +25,8 @@ android {
         // 26 (not 24): pdfbox-io 3.0.8 uses MethodHandle.invoke, which D8 only
         // dexes for API 26+. No PDFBox version fixes this (3.0.8 is latest).
         minSdk = 26
-        versionCode = 4
-        versionName = "0.1.3"
+        versionCode = 5
+        versionName = "0.1.4"
     }
 
     signingConfigs {
@@ -42,7 +42,12 @@ android {
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro",
+            )
             if (keystorePropertiesFile.exists()) {
                 signingConfig = signingConfigs.getByName("release")
             }

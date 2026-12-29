@@ -1,6 +1,6 @@
 # Plan: Offline Android PDF Signer
 
-> Status: M0–M6 complete; offline Android releases v0.1.0–v0.1.3 shipped (latest **v0.1.3**, Dec 2026, versionCode 4). Release signing is configured; optional R8/resource shrinking and CI remain. Created after requirement assessment.
+> Status: M0–M6 complete; offline Android releases v0.1.0–v0.1.4 shipped (latest **v0.1.4**, Dec 2026, versionCode 5). Release signing and R8/resource shrinking are configured; CI remains optional. Created after requirement assessment.
 
 ## Decisions
 
@@ -535,19 +535,29 @@ temp-file PDFBox stream cache on Android with no crash or OOM.
 - **Releases:** `android-v0.1.0` (initial offline app), `android-v0.1.1`
   (Google Docs/Skia split-operator placeholder fix), `android-v0.1.2`
   (stale preview during signer-name edits), `android-v0.1.3` (real keyboard
-  bounce fix via `adjustResize` + `imePadding`). All are signed with the same
-  release key (`mobile/keystore/release.jks` + untracked
-  `mobile/keystore.properties`); future APK updates must keep using that key.
+  bounce fix via `adjustResize` + `imePadding`), `android-v0.1.4` (R8
+  minification + resource shrinking). All are signed with the same release key
+  (`mobile/keystore/release.jks` + untracked `mobile/keystore.properties`);
+  future APK updates must keep using that key.
+- **APK size / R8 (v0.1.4):** release builds now enable `isMinifyEnabled = true`
+  and `isShrinkResources = true` with `mobile/app/proguard-rules.pro`, cutting
+  the signed APK from ~11.7 MB to ~3.1 MB. Rules cover PDFBox's unused
+  AWT/ImageIO/SLF4J/log4j references, reflective `StandardSecurityHandler`
+  construction, commons-logging's reflective factory/fallback loggers, and
+  `org.apache.fontbox.cmap.CMapParser`. `CMapParser` was the critical catch:
+  it loads built-in CMaps such as `Identity-H` via relative
+  `Class.getResourceAsStream("Identity-H")`, so R8 repackaging broke embedded
+  CID fonts until the class name/package was kept.
+- **v0.1.4 on-device verification (API 36 emulator):** installed the signed R8
+  release APK; signature preview rendered; signed a batch of 8 PDFs (7 signed,
+  1 no-placeholder skipped), including the Google Docs/Skia `WFA.pdf` and
+  `Identity-H` CID-font letters; Save ZIP wrote `signed_pdfs.zip` and Share ZIP
+  opened the system chooser. Pulled outputs all rendered, had 0 placeholders
+  remaining, and had no missing-CMap failures.
 - **Current release verification:** `./gradlew build --no-daemon` green —
   **74 JVM tests** (57 engine + 17 app), lint clean, debug + release APKs;
   on-device API 36 emulator verified multi-PDF signing, preview, Save/Share
-  ZIP, and stable typing with the keyboard open.
-- **APK size / R8:** current signed release APK is ~11.7 MB with
-  `isMinifyEnabled = false`. A local trial enabling `isMinifyEnabled = true`
-  and `isShrinkResources = true` plus AGP's `dontwarn` rules for PDFBox's
-  unused AWT/SLF4J/log4j references produced a ~3.1 MB signed APK. It was not
-  committed or device-tested; enabling it requires keeping needed
-  PDFBox/FontBox resources and running the full fixture/emulator regression.
+  ZIP, stable typing with the keyboard open, and R8 release signing.
 - **Optional remaining work:** CI workflow for `./gradlew build`, final
   physical-device regression (including Samsung keyboard/SAF/camera), and
   app-store/AAB packaging only if Play Store distribution is desired.
